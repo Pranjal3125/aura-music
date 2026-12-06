@@ -152,6 +152,15 @@ export function sanitizeSettings(raw: unknown): AuraUserSettings {
   return out;
 }
 
+function getSafeLocalStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function readCookieValue(name: string): string | null {
   if (typeof document === 'undefined' || !document.cookie) return null;
   const prefix = `${name}=`;
@@ -179,9 +188,10 @@ function writeCookieAndStorage(settings: AuraUserSettings): void {
     }
   }
 
-  if (typeof window !== 'undefined' && window.localStorage) {
+  const storage = getSafeLocalStorage();
+  if (storage) {
     try {
-      window.localStorage.setItem(PREFS_COOKIE_NAME, serialized);
+      storage.setItem(PREFS_COOKIE_NAME, serialized);
     } catch {
       // Ignore storage quota / private mode errors
     }
@@ -191,9 +201,10 @@ function writeCookieAndStorage(settings: AuraUserSettings): void {
 export function loadUserSettings(): AuraUserSettings {
   const cookieRaw = readCookieValue(PREFS_COOKIE_NAME);
 
-  if (typeof window !== 'undefined' && window.localStorage) {
+  const storage = getSafeLocalStorage();
+  if (storage) {
     try {
-      const stored = window.localStorage.getItem(PREFS_COOKIE_NAME);
+      const stored = storage.getItem(PREFS_COOKIE_NAME);
       if (stored) {
         const parsed = sanitizeSettings(JSON.parse(stored));
         if (!cookieRaw) {

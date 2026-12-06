@@ -1388,3 +1388,51 @@ test('getKnownYoutubeFullTrack, upgradeToFullYoutubeTrack, and LightAudioEngine 
     (globalThis as Record<string, unknown>).document = prevDoc;
   }
 });
+
+test('settingsStorage clamps out-of-range values and survives restricted localStorage SecurityError', () => {
+  const prevWin = (globalThis as Record<string, unknown>).window;
+  const prevDoc = (globalThis as Record<string, unknown>).document;
+  let cookieJar = '';
+
+  const restrictedWindow = {};
+  Object.defineProperty(restrictedWindow, 'localStorage', {
+    get() {
+      throw new Error('SecurityError: The operation is insecure.');
+    },
+  });
+  (globalThis as Record<string, unknown>).window = restrictedWindow;
+  (globalThis as Record<string, unknown>).document = {
+    get cookie() {
+      return cookieJar;
+    },
+    set cookie(v: string) {
+      cookieJar = v.split(';')[0];
+    },
+  };
+
+  try {
+    const sanitized = sanitizeSettings({
+      volume: 4.5,
+      eqBands: { bass: 30, mid: -25, treble: 6 },
+      lyricStyle: 'invalid_style',
+      edgeStyle: 'lumn_vivid',
+      presetId: 'x'.repeat(120),
+    });
+    assert.equal(sanitized.volume, 1);
+    assert.deepEqual(sanitized.eqBands, { bass: 12, mid: -12, treble: 6 });
+    assert.equal(sanitized.lyricStyle, undefined);
+    assert.equal(sanitized.edgeStyle, 'lumn_vivid');
+    assert.equal(sanitized.presetId, undefined);
+
+    const saved = saveUserSettings({ volume: -0.5, muted: true });
+    assert.equal(saved.volume, 0);
+    assert.equal(saved.muted, true);
+
+    const reloaded = loadUserSettings();
+    assert.equal(reloaded.volume, 0);
+    assert.equal(reloaded.muted, true);
+  } finally {
+    (globalThis as Record<string, unknown>).window = prevWin;
+    (globalThis as Record<string, unknown>).document = prevDoc;
+  }
+});
