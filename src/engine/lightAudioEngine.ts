@@ -1,3 +1,5 @@
+import { matchesRecordingDuration } from '../services/recordingDuration';
+
 /**
  * Studio-Grade Zero-Lag 120fps Audio DSP & Beat-Sync Engine.
  * Supports:
@@ -40,14 +42,15 @@ interface YtApiGlobal {
   Player: new (
     el: HTMLElement,
     opts: {
-      width: number;
-      height: number;
+      width: number | string;
+      height: number | string;
       videoId: string;
       playerVars?: Record<string, string | number>;
       events?: {
         onReady?: (ev: { target: YtPlayerLike }) => void;
         onStateChange?: (ev: { data: number; target: YtPlayerLike }) => void;
         onError?: (ev: { data: number; target: YtPlayerLike }) => void;
+        onAutoplayBlocked?: () => void;
       };
     }
   ) => YtPlayerLike;
@@ -75,24 +78,24 @@ function loadYouTubeIframeApi(): Promise<YtApiGlobal> {
 
   ytApiLoadPromise = new Promise<YtApiGlobal>((resolve, reject) => {
     let settled = false;
+    let script: HTMLScriptElement | undefined;
+    const prevReady = win.onYouTubeIframeAPIReady;
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
-      if (err) {
+      if (win.onYouTubeIframeAPIReady === ready) win.onYouTubeIframeAPIReady = prevReady;
+      if (err || !win.YT?.Player) {
+        script?.remove();
         ytApiLoadPromise = null;
-        reject(err);
-      } else if (win.YT?.Player) {
-        resolve(win.YT);
+        reject(err || new Error('YouTube IFrame API missing YT.Player'));
       } else {
-        ytApiLoadPromise = null;
-        reject(new Error('YouTube IFrame API missing YT.Player'));
+        resolve(win.YT);
       }
     };
 
     const timer = window.setTimeout(() => finish(new Error('YouTube IFrame API timeout')), 8500);
-    const prevReady = win.onYouTubeIframeAPIReady;
-    win.onYouTubeIframeAPIReady = () => {
+    const ready = () => {
       try {
         prevReady?.();
       } catch {
@@ -100,10 +103,11 @@ function loadYouTubeIframeApi(): Promise<YtApiGlobal> {
       }
       finish();
     };
+    win.onYouTubeIframeAPIReady = ready;
 
     const existing = document.querySelector('script[src*="youtube.com/iframe_api"]') as HTMLScriptElement | null;
     if (!existing) {
-      const script = document.createElement('script');
+      script = document.createElement('script');
       script.src = 'https://www.youtube.com/iframe_api';
       script.async = true;
       script.onerror = () => finish(new Error('Failed to load YouTube IFrame API'));
@@ -122,6 +126,27 @@ export function extractYoutubeVideoId(url: string): string | null {
   return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
 }
 
+function waitForVideoSlot(signal: AbortSignal): Promise<HTMLElement> {
+  const existing = document.getElementById('aura-video-source');
+  if (existing) return Promise.resolve(existing);
+  return new Promise((resolve, reject) => {
+    const stop = () => {
+      observer.disconnect();
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+    };
+    const cancel = () => { stop(); reject(new DOMException('Track changed', 'AbortError')); };
+    const observer = new MutationObserver(() => {
+      const slot = document.getElementById('aura-video-source');
+      if (slot) { stop(); resolve(slot); }
+    });
+    const timer = setTimeout(() => { stop(); reject(new Error('The video player is unavailable.')); }, 1500);
+    if (signal.aborted) { cancel(); return; }
+    observer.observe(document.body, { childList: true, subtree: true });
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+}
+
 export class LightAudioEngine {
   private primaryAudio: HTMLAudioElement;
   private fallbackAudio: HTMLAudioElement;
@@ -137,8 +162,15 @@ export class LightAudioEngine {
   private ytPendingResolve: (() => void) | null = null;
   private ytPendingReject: ((err: Error) => void) | null = null;
   private ytPendingTimer: number | null = null;
+  private ytMetadataTimer: number | null = null;
+  private ytMetadataDeadline = 0;
   private ytLoadSeq = 0;
   private loadSeq = 0;
+  private captureRequest = 0;
+  private sourceUrl = '';
+  private loadController = new AbortController();
+  private expectedCatalogDuration: number | undefined;
+  private started = false;
 
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
@@ -187,6 +219,8 @@ export class LightAudioEngine {
   public onEnded?: () => void;
   public onPlayStateChange?: (playing: boolean) => void;
   public onDurationChange?: (duration: number) => void;
+  public onStreamError?: (url: string, elapsed: number) => void;
+  public onCaptureEnded?: () => void;
 
   constructor(initial?: { volume?: number; eq?: { bass: number; mid: number; treble: number } }) {
     const initialVol =
@@ -209,22 +243,28 @@ export class LightAudioEngine {
     }
 
     const bindEvents = (el: HTMLAudioElement, isFallbackEl: boolean) => {
+      const current = () => !!this.sourceUrl && !this.usingYoutube && this.liveMode === 'none' &&
+        this.usingFallback === isFallbackEl && !!el.src;
       el.addEventListener('play', () => {
-        if (this.usingFallback === isFallbackEl) this.onPlayStateChange?.(true);
+        if (current() && !el.paused) this.onPlayStateChange?.(true);
       });
       el.addEventListener('pause', () => {
-        if (this.usingFallback === isFallbackEl) this.onPlayStateChange?.(false);
+        if (current() && el.paused) this.onPlayStateChange?.(false);
       });
       el.addEventListener('ended', () => {
-        if (this.usingFallback === isFallbackEl) {
+        if (current() && el.ended) {
           this.onPlayStateChange?.(false);
           this.onEnded?.();
         }
       });
-      el.addEventListener('loadedmetadata', () => {
-        if (this.usingFallback === isFallbackEl && isFinite(el.duration) && el.duration > 0) {
+      el.addEventListener('durationchange', () => {
+        if (!current() || !Number.isFinite(el.duration) || el.duration <= 0) return;
+        if (this.expectedCatalogDuration === undefined || matchesRecordingDuration(el.duration, this.expectedCatalogDuration)) {
           this.onDurationChange?.(el.duration);
-        }
+        } else if (this.started) this.onStreamError?.(this.sourceUrl, el.currentTime);
+      });
+      el.addEventListener('error', () => {
+        if (current() && this.started && el.error) this.onStreamError?.(this.sourceUrl, el.currentTime);
       });
     };
 
@@ -366,8 +406,17 @@ export class LightAudioEngine {
     this.ytPendingReject = null;
   }
 
+  private clearYoutubeMetadataWait(): void {
+    if (this.ytMetadataTimer !== null) window.clearTimeout(this.ytMetadataTimer);
+    this.ytMetadataTimer = null;
+    this.ytMetadataDeadline = 0;
+  }
+
   private stopYoutubeIfActive(): void {
+    const reject = this.ytPendingReject;
     this.clearYoutubePending();
+    this.clearYoutubeMetadataWait();
+    reject?.(new DOMException('Track changed', 'AbortError'));
     if (this.usingYoutube) {
       this.usingYoutube = false;
       this.ytPlaying = false;
@@ -380,13 +429,35 @@ export class LightAudioEngine {
         // ignore
       }
     }
+    this.ytReady = false;
+    const player = this.ytPlayer;
+    this.ytPlayer = null;
+    try { player?.destroy(); } catch { /* the provider may already have removed the iframe */ }
+    this.ytHostEl?.remove();
+    this.ytHostEl = null;
+  }
+
+  public stop(): void {
+    ++this.loadSeq;
+    ++this.captureRequest;
+    this.sourceUrl = '';
+    this.started = false;
+    this.loadController.abort();
+    this.stopLiveCapture();
+    this.stopYoutubeIfActive();
+    for (const el of [this.primaryAudio, this.fallbackAudio]) {
+      el.pause();
+      el.removeAttribute('src');
+      el.load?.();
+    }
+    this.onPlayStateChange?.(false);
   }
 
   private applyYoutubeVolume(): void {
     if (!this.ytPlayer || !this.ytReady) return;
     try {
       const pct = Math.round(this.volumeState * 100);
-      if (pct <= 0) {
+      if (pct <= 0 || (!this.started && this.expectedCatalogDuration !== undefined)) {
         this.ytPlayer.mute();
       } else {
         this.ytPlayer.unMute();
@@ -399,15 +470,31 @@ export class LightAudioEngine {
 
   private handleYoutubeStateChange(state: number, target: YtPlayerLike): void {
     if (!this.usingYoutube || this.ytLoadSeq !== this.loadSeq) return;
+    if (state !== 1) this.clearYoutubeMetadataWait();
     if (state === 1) {
-      // PLAYING
-      this.ytPlaying = true;
-      try {
-        const d = target.getDuration();
-        if (isFinite(d) && d > 0) {
-          this.ytDuration = d;
-          this.onDurationChange?.(d);
+      let d = 0;
+      try { d = target.getDuration(); } catch { /* The iframe can start before its metadata arrives. */ }
+      if (this.expectedCatalogDuration !== undefined) {
+        if (!(Number.isFinite(d) && d > 0)) {
+          if (!this.ytMetadataDeadline) this.ytMetadataDeadline = performance.now() + 2500;
+          if (performance.now() >= this.ytMetadataDeadline) this.handleYoutubeError(0);
+          else if (this.ytMetadataTimer === null) {
+            this.ytMetadataTimer = window.setTimeout(() => {
+              this.ytMetadataTimer = null;
+              this.handleYoutubeStateChange(1, target);
+            }, 100);
+          }
+          return;
         }
+        if (!matchesRecordingDuration(d, this.expectedCatalogDuration)) { this.handleYoutubeError(0); return; }
+      }
+      this.clearYoutubeMetadataWait();
+      this.ytPlaying = true;
+      if (Number.isFinite(d) && d > 0) {
+        this.ytDuration = d;
+        this.onDurationChange?.(d);
+      }
+      try {
         const t = target.getCurrentTime();
         if (isFinite(t) && t >= 0) {
           this.ytLastPollSec = t;
@@ -416,6 +503,7 @@ export class LightAudioEngine {
       } catch {
         // ignore
       }
+      this.started = true;
       this.applyYoutubeVolume();
       this.onPlayStateChange?.(true);
       const res = this.ytPendingResolve;
@@ -438,7 +526,11 @@ export class LightAudioEngine {
     this.ytPlaying = false;
     const rej = this.ytPendingReject;
     this.clearYoutubePending();
-    rej?.(new Error(`YouTube embed playback error (${code})`));
+    const url = this.sourceUrl;
+    const elapsed = this.getCurrentTime();
+    this.stop();
+    if (rej) rej(new Error(`YouTube embed playback error (${code})`));
+    else this.onStreamError?.(url, elapsed);
   }
 
   private async loadAndPlayYoutube(videoId: string, seq: number): Promise<void> {
@@ -450,6 +542,8 @@ export class LightAudioEngine {
     this.ytLastPollMs = performance.now();
 
     const YT = await loadYouTubeIframeApi();
+    if (seq !== this.loadSeq) return;
+    const slot = await waitForVideoSlot(this.loadController.signal);
     if (seq !== this.loadSeq) return;
 
     return new Promise<void>((resolve, reject) => {
@@ -463,9 +557,9 @@ export class LightAudioEngine {
           try {
             const st = this.ytPlayer.getPlayerState();
             if (st === 5 || st === -1 || st === 2) {
-              const res = this.ytPendingResolve;
+              const rej = this.ytPendingReject;
               this.clearYoutubePending();
-              res?.();
+              rej?.(new DOMException('Press Play to start audio.', 'NotAllowedError'));
               return;
             }
           } catch {
@@ -477,39 +571,13 @@ export class LightAudioEngine {
         rej?.(new Error('YouTube playback start timed out'));
       }, 6500);
 
-      if (this.ytPlayer && this.ytReady) {
-        try {
-          this.applyYoutubeVolume();
-          this.ytPlayer.loadVideoById({ videoId, startSeconds: 0 });
-          this.ytPlayer.playVideo();
-        } catch (err) {
-          this.clearYoutubePending();
-          reject(err instanceof Error ? err : new Error('YouTube loadVideoById failed'));
-        }
-        return;
-      }
-
-      if (!this.ytHostEl) {
-        const host = document.createElement('div');
-        host.setAttribute('data-aura-yt-host', 'true');
-        host.setAttribute('aria-hidden', 'true');
-        host.style.position = 'fixed';
-        host.style.right = '0';
-        host.style.bottom = '0';
-        host.style.width = '1px';
-        host.style.height = '1px';
-        host.style.opacity = '0';
-        host.style.clipPath = 'inset(50%)';
-        host.style.pointerEvents = 'none';
-        host.style.overflow = 'hidden';
-        host.style.zIndex = '-1';
-        const mount = document.createElement('div');
-        host.appendChild(mount);
-        document.body.appendChild(host);
-        this.ytHostEl = host;
-      }
-
-      const mountTarget = (this.ytHostEl.firstElementChild as HTMLElement) || this.ytHostEl;
+      const host = document.createElement('div');
+      host.className = 'aura-youtube-host';
+      host.setAttribute('data-aura-yt-host', 'true');
+      const mountTarget = document.createElement('div');
+      host.appendChild(mountTarget);
+      slot.appendChild(host);
+      this.ytHostEl = host;
       const origin =
         typeof window !== 'undefined' && /^https?:/i.test(window.location.origin)
           ? window.location.origin
@@ -517,14 +585,12 @@ export class LightAudioEngine {
 
       try {
         this.ytPlayer = new YT.Player(mountTarget, {
-          width: 200,
-          height: 112,
+          width: '100%',
+          height: '100%',
           videoId,
           playerVars: {
-            autoplay: 1,
-            controls: 0,
-            disablekb: 1,
-            fs: 0,
+            autoplay: 0,
+            controls: 1,
             iv_load_policy: 3,
             modestbranding: 1,
             playsinline: 1,
@@ -533,17 +599,24 @@ export class LightAudioEngine {
           },
           events: {
             onReady: (ev) => {
+              if (!this.usingYoutube || seq !== this.loadSeq) return;
               this.ytReady = true;
-              if (!this.usingYoutube || this.ytLoadSeq !== this.loadSeq) return;
-              this.applyYoutubeVolume();
               try {
+                if (this.expectedCatalogDuration !== undefined) ev.target.mute();
+                else this.applyYoutubeVolume();
                 ev.target.playVideo();
               } catch {
                 // ignore
               }
             },
-            onStateChange: (ev) => this.handleYoutubeStateChange(ev.data, ev.target),
-            onError: (ev) => this.handleYoutubeError(ev.data),
+            onStateChange: (ev) => { if (seq === this.loadSeq) this.handleYoutubeStateChange(ev.data, ev.target); },
+            onError: (ev) => { if (seq === this.loadSeq) this.handleYoutubeError(ev.data); },
+            onAutoplayBlocked: () => {
+              if (seq !== this.loadSeq) return;
+              const reject = this.ytPendingReject;
+              this.clearYoutubePending();
+              reject?.(new DOMException('Press Play to start audio.', 'NotAllowedError'));
+            },
           },
         });
       } catch (err) {
@@ -553,108 +626,115 @@ export class LightAudioEngine {
     });
   }
 
-  public async loadAndPlay(url: string): Promise<void> {
-    const seq = ++this.loadSeq;
-    this.stopLiveCapture();
-    this.primaryAudio.pause();
-    this.fallbackAudio.pause();
+  private async playElement(el: HTMLAudioElement, url: string, signal: AbortSignal): Promise<void> {
+    el.volume = this.volumeState;
+    el.src = url;
+    const expected = this.expectedCatalogDuration;
+    if (expected !== undefined) {
+      await new Promise<void>((resolve, reject) => {
+        const finish = (error?: Error) => {
+          clearTimeout(timer);
+          el.removeEventListener('loadedmetadata', metadata);
+          el.removeEventListener('error', failed);
+          signal.removeEventListener('abort', cancelled);
+          if (error) reject(error); else resolve();
+        };
+        const metadata = () => finish(matchesRecordingDuration(el.duration, expected)
+          ? undefined : new RangeError('Stream duration differs from the selected recording.'));
+        const failed = () => finish(new Error('Audio metadata unavailable.'));
+        const cancelled = () => finish(new DOMException('Track changed', 'AbortError'));
+        const timer = setTimeout(failed, 6500);
+        el.addEventListener('loadedmetadata', metadata);
+        el.addEventListener('error', failed);
+        signal.addEventListener('abort', cancelled, { once: true });
+        if (signal.aborted) cancelled();
+        else if (el.readyState >= 1) metadata();
+      });
+    }
+    if (signal.aborted) return;
+    await new Promise<void>((resolve, reject) => {
+      const finish = (error?: unknown) => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+        if (error) reject(error); else resolve();
+      };
+      const cancel = () => finish(new DOMException('Track changed', 'AbortError'));
+      const timer = setTimeout(() => finish(new Error('Audio playback timed out.')), 9000);
+      signal.addEventListener('abort', cancel, { once: true });
+      el.play().then(() => finish(), finish);
+    });
+    if (!signal.aborted) {
+      this.started = true;
+      if (Number.isFinite(el.duration) && el.duration > 0) this.onDurationChange?.(el.duration);
+    }
+  }
+
+  public async loadAndPlay(url: string, expectedCatalogDuration?: number): Promise<void> {
+    this.stop();
+    if (!url) throw new Error('Missing full-track stream');
+    const seq = this.loadSeq;
+    this.loadController = new AbortController();
+    const signal = this.loadController.signal;
+    this.sourceUrl = url;
+    this.expectedCatalogDuration = expectedCatalogDuration;
     this.prevFreqData.fill(0);
     this.vocalImpulse = 0;
     this.lineAccentImpulse = 0;
 
     const ytVideoId = extractYoutubeVideoId(url);
     if (ytVideoId) {
-      this.primaryAudio.removeAttribute('src');
-      this.fallbackAudio.removeAttribute('src');
       await this.loadAndPlayYoutube(ytVideoId, seq);
       return;
     }
-    this.stopYoutubeIfActive();
-
     const origin = this.getOrigin(url);
-    if (origin && this.corsBlockedOrigins.has(origin)) {
-      this.primaryAudio.removeAttribute('src');
-      this.usingFallback = true;
-      this.fallbackAudio.volume = this.volumeState;
-      this.fallbackAudio.src = url;
-      this.fallbackAudio.currentTime = 0;
+    this.usingFallback = !!origin && this.corsBlockedOrigins.has(origin);
+    if (!this.usingFallback) {
+      this.ensureContext();
+      if (this.ctx?.state === 'suspended') void this.ctx.resume().catch(() => {});
       try {
-        await this.fallbackAudio.play();
-      } catch (fbErr) {
-        if (seq !== this.loadSeq) return;
-        if (fbErr instanceof DOMException && fbErr.name === 'AbortError') return;
-        throw fbErr;
-      }
-      return;
-    }
-
-    this.usingFallback = false;
-    this.ensureContext();
-    if (this.ctx?.state === 'suspended') {
-      await this.ctx.resume().catch(() => {});
-    }
-
-    this.primaryAudio.volume = this.volumeState;
-    this.primaryAudio.src = url;
-    this.primaryAudio.currentTime = 0;
-
-    try {
-      await this.primaryAudio.play();
-    } catch (err) {
-      if (seq !== this.loadSeq) return;
-      const errName = err instanceof DOMException ? err.name : '';
-      // Autoplay gesture block -> surface cleanly without switching to fallback
-      if (errName === 'NotAllowedError') {
-        throw err;
-      }
-      if (errName === 'AbortError') {
+        await this.playElement(this.primaryAudio, url, signal);
         return;
-      }
-      // CORS / Media decode error on crossOrigin="anonymous" -> fall back seamlessly to direct non-CORS <audio>
-      this.primaryAudio.pause();
-      this.primaryAudio.removeAttribute('src');
-      this.usingFallback = true;
-      this.fallbackAudio.volume = this.volumeState;
-      this.fallbackAudio.src = url;
-      this.fallbackAudio.currentTime = 0;
-      try {
-        await this.fallbackAudio.play();
-        if (origin) this.corsBlockedOrigins.add(origin);
-      } catch (fbErr) {
-        if (seq !== this.loadSeq) return;
-        if (fbErr instanceof DOMException && fbErr.name === 'AbortError') return;
-        throw fbErr;
+      } catch (err) {
+        if (signal.aborted) return;
+        if (err instanceof RangeError || (err instanceof DOMException && err.name === 'NotAllowedError')) throw err;
+        this.usingFallback = true;
+        this.primaryAudio.pause();
+        this.primaryAudio.removeAttribute('src');
       }
     }
+    await this.playElement(this.fallbackAudio, url, signal);
+    if (!signal.aborted && origin) this.corsBlockedOrigins.add(origin);
   }
 
-  public async startTabCapture(): Promise<void> {
-    this.stopYoutubeIfActive();
-    this.primaryAudio.pause();
-    this.fallbackAudio.pause();
-    this.stopLiveCapture();
+  public async startCapture(kind: 'tab' | 'mic', isCurrent: () => boolean = () => true): Promise<void> {
+    const request = ++this.captureRequest;
     const ctx = this.ensureContext();
     if (!ctx || !this.analyser) throw new Error('AudioContext unavailable');
 
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: true,
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      } as MediaTrackConstraints,
-    });
-
+    const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    const stream = kind === 'tab'
+      ? await navigator.mediaDevices.getDisplayMedia({ video: true, audio })
+      : await navigator.mediaDevices.getUserMedia({ audio });
     const audioTracks = stream.getAudioTracks();
-    stream.getVideoTracks().forEach((t) => t.stop());
-    if (audioTracks.length === 0) {
-      stream.getTracks().forEach((t) => t.stop());
-      throw new Error('Enable "Share tab audio" when choosing a tab.');
+    if (request !== this.captureRequest || !isCurrent()) {
+      stream.getTracks().forEach(track => track.stop());
+      throw new DOMException('Track changed', 'AbortError');
     }
-
-    const audioOnly = new MediaStream(audioTracks);
+    if (audioTracks.length === 0) {
+      stream.getTracks().forEach(track => track.stop());
+      throw new Error(kind === 'tab' ? 'Enable "Share tab audio" when choosing a tab.' : 'No microphone audio was available.');
+    }
+    stream.getVideoTracks().forEach(track => track.stop());
+    const audioOnly = kind === 'tab' ? new MediaStream(audioTracks) : stream;
+    let source: MediaStreamAudioSourceNode;
+    try { source = ctx.createMediaStreamSource(audioOnly); } catch (error) {
+      audioTracks.forEach(track => track.stop());
+      throw error;
+    }
+    // Keep the current song and lyric clock intact until the selected input is usable.
+    this.stop();
     this.activeStream = audioOnly;
-    this.liveMode = 'tab';
+    this.liveMode = kind;
     this.liveStartMs = performance.now();
 
     try {
@@ -662,43 +742,23 @@ export class LightAudioEngine {
     } catch {
       // ignore
     }
-    this.streamNode = ctx.createMediaStreamSource(audioOnly);
+    this.streamNode = source;
     this.streamNode.connect(this.analyser);
     this.onPlayStateChange?.(true);
 
     audioTracks[0].onended = () => {
+      if (this.activeStream !== audioOnly) return;
       this.stopLiveCapture();
       this.onPlayStateChange?.(false);
+      this.onCaptureEnded?.();
     };
   }
 
-  public async startMicCapture(): Promise<void> {
-    this.stopYoutubeIfActive();
-    this.primaryAudio.pause();
-    this.fallbackAudio.pause();
-    this.stopLiveCapture();
-    const ctx = this.ensureContext();
-    if (!ctx || !this.analyser) throw new Error('AudioContext unavailable');
-
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    });
-    this.activeStream = stream;
-    this.liveMode = 'mic';
-    this.liveStartMs = performance.now();
-
-    try {
-      this.analyser.disconnect();
-    } catch {
-      // ignore
-    }
-    this.streamNode = ctx.createMediaStreamSource(stream);
-    this.streamNode.connect(this.analyser);
-    this.onPlayStateChange?.(true);
-  }
+  public startTabCapture(): Promise<void> { return this.startCapture('tab'); }
+  public startMicCapture(): Promise<void> { return this.startCapture('mic'); }
 
   public play(): void {
-    if (this.liveMode !== 'none') return;
+    if (this.liveMode !== 'none' || !this.sourceUrl) return;
     if (this.usingYoutube) {
       this.applyYoutubeVolume();
       try {
@@ -709,8 +769,9 @@ export class LightAudioEngine {
       return;
     }
     if (!this.usingFallback) this.ensureContext();
-    void this.activeEl.play().catch(() => {
-      // Ignore transient play rejection (e.g. autoplay lock before user gesture)
+    const url = this.sourceUrl;
+    void this.activeEl.play().then(() => { if (this.sourceUrl === url) this.started = true; }).catch((err) => {
+      if (this.sourceUrl === url && err?.name !== 'NotAllowedError' && err?.name !== 'AbortError') this.onStreamError?.(url, this.getCurrentTime());
     });
   }
 
@@ -822,7 +883,8 @@ export class LightAudioEngine {
       if (this.ytPlayer && this.ytReady) {
         try {
           const d = this.ytPlayer.getDuration();
-          if (isFinite(d) && d > 0) {
+          if (isFinite(d) && d > 0 && (this.expectedCatalogDuration === undefined ||
+            matchesRecordingDuration(d, this.expectedCatalogDuration))) {
             this.ytDuration = d;
             return d;
           }
@@ -1060,23 +1122,8 @@ export class LightAudioEngine {
   }
 
   public dispose(): void {
-    this.stopLiveCapture();
-    this.stopYoutubeIfActive();
-    try {
-      this.ytPlayer?.destroy();
-    } catch {
-      // ignore
-    }
-    this.ytPlayer = null;
-    this.ytReady = false;
-    if (this.ytHostEl) {
-      this.ytHostEl.remove();
-      this.ytHostEl = null;
-    }
-    this.primaryAudio.pause();
-    this.primaryAudio.src = '';
-    this.fallbackAudio.pause();
-    this.fallbackAudio.src = '';
+    this.onStreamError = undefined;
+    this.stop();
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

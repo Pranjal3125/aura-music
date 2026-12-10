@@ -22,7 +22,10 @@ import {
   Infinity as InfinityIcon,
   Repeat1,
   Shuffle,
-  Crosshair,
+  ChevronLeft,
+  Ellipsis,
+  Layers3,
+  Check,
 } from 'lucide-react';
 import type {
   AmbientParticleId,
@@ -40,31 +43,30 @@ import type {
 } from './types';
 import { EQ_PRESETS, VIBE_PRESETS } from './data/presets';
 import {
-  cleanTrackTitle,
-  detectChorusStartTime,
   estimateTrackBpm,
   extractPaletteFromArtwork,
   fetchInfiniteRadioSongs,
-  fetchItunesSongs,
   fetchSyncedLyricsDetailed,
+  fullTrackSources,
   getCustomSaavnBaseUrl,
-  getKnownPreviewOffset,
   launchRadioStation,
   loadFeaturedSongs,
   makeSongKey,
+  parseLrc,
   parseLocalFileName,
   setCustomSaavnBaseUrl,
-  upgradeToFullSaavnTrack,
-  upgradeToFullYoutubeTrack,
+  type LyricsFetchResult,
 } from './services/musicApi';
 import { loadUserSettings, saveUserSettings, type EqBands } from './services/settingsStorage';
 import { computeLyricCursor, type LyricPhase } from './services/lyricSync';
+import { getSpotlightCue, getStageCues } from './engine/wordSpotlight';
 import { LightAudioEngine } from './engine/lightAudioEngine';
 import { directSongAutonomously, directSongWithGemini, presetToBlueprint } from './engine/vibeBrain';
 import { ListeningRoom } from './components/ListeningRoom';
 import { SIGNAL_PALETTE, type SculptureForm } from './components/SignalSculpture';
 import { SearchBar } from './components/SearchBar';
-import { LyricsStage } from './components/LyricsStage';
+import { StageDisclosure, StageSeekBar } from './components/StageControls';
+import './components/player-stage.css';
 import { AmbientParticles } from './components/AmbientParticles';
 import { COMPANION_SNAPSHOT_KEY, CompanionScreen } from './components/CompanionScreen';
 import { LyricsTimelineDrawer } from './components/LyricsTimelineDrawer';
@@ -72,6 +74,8 @@ import { SpectrumHorizon } from './components/SpectrumHorizon';
 import { ClickPulseOverlay } from './components/ClickPulseOverlay';
 import { LumnEdgeCanvas, type LumnCanvasElement } from './components/LumnEdgeCanvas';
 import { LYRIC_STYLES, StudioPopover } from './components/StudioPopover';
+
+const LyricsStage = React.lazy(() => import('./components/LyricsStage').then(module => ({ default: module.LyricsStage })));
 
 function fmtTime(sec: number): string {
   if (!isFinite(sec) || sec < 0) return '0:00';
@@ -129,7 +133,12 @@ const DEMO_TRACK: SongItem = {
   id: 'aura-phase-shift', title: 'Phase Shift', artist: 'AURA', album: 'AURA Originals',
   source: 'demo', audioUrl: './phase-shift.mp3', artworkUrl: '', isFullTrack: true, duration: 32 * 60 / 112,
 };
-const DEMO_LOOK: VibeBlueprint = {
+const NIGHT_SIGNAL: SongItem = {
+  id: 'aura-night-signal', title: 'Night Signal', artist: 'AURA', album: 'AURA Originals',
+  source: 'original', audioUrl: './originals/night-signal.mp3', timedLyricsUrl: './originals/night-signal.lrc',
+  artworkUrl: '', isFullTrack: true, duration: 160,
+};
+const SCULPTURE_LOOK: VibeBlueprint = {
   moodName: 'Signal Sculpture', archetype: 'Electronic', directorNote: 'The sculpture follows the frequency spectrum.',
   source: 'preset', palette: SIGNAL_PALETTE, lyricStyle: 'sculpture', edgeStyle: 'breathing_aura',
   particles: 'none', showSpectrum: false,
@@ -160,8 +169,12 @@ const AuraStage: React.FC = () => {
   const [shuffle, setShuffle] = useState<boolean>(() => initialPrefs.shuffle ?? false);
   const [radioLoading, setRadioLoading] = useState(false);
   const playedKeysRef = useRef<Set<string>>(new Set());
-  const radioFetchPromiseRef = useRef<Promise<SongItem[]> | null>(null);
+  const pendingRadioRef = useRef<{ request: number; task: Promise<SongItem[]> } | null>(null);
   const activeSongIdRef = useRef<string | null>(null);
+  const trackRequestRef = useRef(0);
+  const selectionIntentRef = useRef(0);
+  const lyricRequestRef = useRef(0);
+  const importedLyricsRef = useRef(new Map<string, LyricsFetchResult>());
   const sessionVisualPrefsRef = useRef<{
     lyricStyle?: LyricStyleId;
     edgeStyle?: EdgeStyleId;
@@ -175,6 +188,7 @@ const AuraStage: React.FC = () => {
   });
 
   const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackStatus, setPlaybackStatus] = useState<'loading' | 'ready' | 'unavailable'>('ready');
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState<number>(() => initialPrefs.volume ?? 0.85);
   const [muted, setMuted] = useState<boolean>(() => initialPrefs.muted ?? false);
@@ -182,6 +196,7 @@ const AuraStage: React.FC = () => {
   const [eqBands, setEqBands] = useState<EqBands>(() => initialPrefs.eqBands ?? { bass: 0, mid: 0, treble: 0 });
 
   const [lyrics, setLyrics] = useState<LyricLine[]>([]);
+  const [plainLyrics, setPlainLyrics] = useState('');
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [lyricMatchSource, setLyricMatchSource] = useState<LyricMatchSource>('none');
   const [matchedTrackInfo, setMatchedTrackInfo] = useState<string | undefined>(undefined);
@@ -194,20 +209,22 @@ const AuraStage: React.FC = () => {
   const [isSyncLocked, setIsSyncLocked] = useState(false);
 
   const [musicBlueprint, setMusicBlueprint] = useState<VibeBlueprint>(() => buildInitialBlueprint(initialPrefs));
-  const [demoBlueprint, setDemoBlueprint] = useState(DEMO_LOOK);
+  const [originalBlueprint, setOriginalBlueprint] = useState(SCULPTURE_LOOK);
   const [sculptureForm, setSculptureForm] = useState<SculptureForm>('Knot');
   const [sculpturePalette, setSculpturePalette] = useState(() =>
     VIBE_PRESETS.find(p => p.id === initialPrefs.presetId)?.palette ?? SIGNAL_PALETTE
   );
-  const demoActive = activeSong?.source === 'demo';
-  const blueprint = demoActive ? demoBlueprint : musicBlueprint;
-  const setBlueprint = demoActive ? setDemoBlueprint : setMusicBlueprint;
+  const originalActive = activeSong?.source === 'original' || activeSong?.source === 'demo';
+  const blueprint = originalActive ? originalBlueprint : musicBlueprint;
+  const setBlueprint = originalActive ? setOriginalBlueprint : setMusicBlueprint;
   const [activePresetId, setActivePresetId] = useState<string>(() => initialPrefs.presetId ?? 'verci-lumn');
   const [visualIcons, setVisualIcons] = useState<boolean>(() => initialPrefs.visualIcons ?? true);
   const [lockPreset, setLockPreset] = useState<boolean>(() => initialPrefs.lockPreset ?? false);
 
-  const [geminiKey, setGeminiKey] = useState(() => localStorage.getItem('aura_gemini_key') || '');
-  const [keyDraft, setKeyDraft] = useState(() => localStorage.getItem('aura_gemini_key') || '');
+  const [geminiKey, setGeminiKey] = useState(() => {
+    try { return localStorage.getItem('aura_gemini_key') || ''; } catch { return ''; }
+  });
+  const [keyDraft, setKeyDraft] = useState(geminiKey);
   const [keySaved, setKeySaved] = useState(false);
   const [saavnUrlDraft, setSaavnUrlDraft] = useState(() => getCustomSaavnBaseUrl() || '');
   const [saavnUrlSaved, setSaavnUrlSaved] = useState(false);
@@ -216,7 +233,6 @@ const AuraStage: React.FC = () => {
   const [lyricsDrawerOpen, setLyricsDrawerOpen] = useState(false);
   const [promptInput, setPromptInput] = useState('');
   const [toast, setToast] = useState<string | null>(null);
-  const [seekHover, setSeekHover] = useState<{ pct: number; sec: number } | null>(null);
 
   const [focusRemaining, setFocusRemaining] = useState<number | null>(null);
   const [recordingSec, setRecordingSec] = useState<number | null>(null);
@@ -254,6 +270,7 @@ const AuraStage: React.FC = () => {
     spectrum: new Float32Array(32),
   });
   const channelRef = useRef<BroadcastChannel | null>(null);
+  const wakeStageClock = useRef<(() => void) | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -353,10 +370,10 @@ const AuraStage: React.FC = () => {
     (patch: Partial<Pick<VibeBlueprint, 'lyricStyle' | 'edgeStyle' | 'particles' | 'showSpectrum'>>) => {
       sessionVisualPrefsRef.current = { ...sessionVisualPrefsRef.current, ...patch };
       setMusicBlueprint((b) => ({ ...b, ...patch }));
-      if (demoActive) setDemoBlueprint((b) => ({ ...b, ...patch }));
+      if (originalActive) setOriginalBlueprint((b) => ({ ...b, ...patch }));
       saveUserSettings(patch);
     },
-    [demoActive]
+    [originalActive]
   );
 
   const applyPreset = useCallback(
@@ -372,7 +389,7 @@ const AuraStage: React.FC = () => {
       setActivePresetId(preset.id);
       setSculpturePalette(preset.palette);
       setMusicBlueprint(presetToBlueprint(preset));
-      if (demoActive) setDemoBlueprint(presetToBlueprint(preset));
+      if (originalActive) setOriginalBlueprint(presetToBlueprint(preset));
       saveUserSettings({
         presetId: preset.id,
         lyricStyle: preset.lyricStyle,
@@ -382,12 +399,13 @@ const AuraStage: React.FC = () => {
       });
       showToast(`Preset: ${preset.name}`);
     },
-    [showToast, demoActive]
+    [showToast, originalActive]
   );
 
   const replenishRadio = useCallback(
     async (seed: SongItem, baseQueue: SongItem[]): Promise<SongItem[]> => {
-      if (radioFetchPromiseRef.current) return radioFetchPromiseRef.current;
+      const request = trackRequestRef.current;
+      if (pendingRadioRef.current?.request === request) return pendingRadioRef.current.task;
       setRadioLoading(true);
       const task = (async () => {
         try {
@@ -397,6 +415,7 @@ const AuraStage: React.FC = () => {
             exclude.add(makeSongKey(s.title, s.artist));
           });
           const fresh = await fetchInfiniteRadioSongs(seed, exclude);
+          if (request !== trackRequestRef.current || !rafStateRef.current.infiniteRadio) return [];
           if (fresh.length > 0) {
             setQueue((prev) => {
               const seen = new Set(prev.map((x) => makeSongKey(x.title, x.artist)));
@@ -406,43 +425,86 @@ const AuraStage: React.FC = () => {
           }
           return fresh;
         } finally {
-          radioFetchPromiseRef.current = null;
-          setRadioLoading(false);
+          if (pendingRadioRef.current?.request === request) {
+            pendingRadioRef.current = null;
+            setRadioLoading(false);
+          }
         }
       })();
-      radioFetchPromiseRef.current = task;
+      pendingRadioRef.current = { request, task };
       return task;
     },
     []
   );
 
+  const applyLyrics = useCallback((song: SongItem, result: LyricsFetchResult) => {
+    setLyrics(result.lines);
+    setPlainLyrics(result.plainText || '');
+    setLyricMatchSource(result.matchSource);
+    setMatchedTrackInfo([result.matchedTrack, result.matchedArtist].filter(Boolean).join(' · ') || undefined);
+    setLyricsLoading(false);
+    const live = song.source === 'live_tab' || song.source === 'live_mic';
+    const offset = live ? 0 : loadSavedOffset(song.id, true) ?? 0;
+    setLyricOffset(offset);
+    setIsSyncLocked(!live && result.lines.length > 0);
+    audioRef.current?.setTrackBpm(estimateTrackBpm(song, result.lines));
+    const stageCues = getStageCues(result.lines, song.source, rafStateRef.current.blueprint.lyricStyle);
+    const cursor = computeLyricCursor(stageCues, audioRef.current?.getCurrentTime() || 0, offset);
+    setActiveLineIdx(cursor.activeLineIdx);
+    setActiveWordIdx(cursor.activeWordIdx);
+    setUpcomingLineIdx(cursor.upcomingLineIdx);
+    setSecondsUntilNext(cursor.secondsUntilNext);
+    setLyricPhase(cursor.phase);
+  }, []);
+
+  const handleGoHome = useCallback(() => {
+    ++selectionIntentRef.current;
+    ++trackRequestRef.current;
+    ++lyricRequestRef.current;
+    activeSongIdRef.current = null;
+    audioRef.current?.stop();
+    setActiveSong(null);
+    setLyricsLoading(false);
+    setIsDirecting(false);
+    setVibePanelOpen(false);
+    setLyricsDrawerOpen(false);
+    setSearchOpen(false);
+    setExternalSearchQuery(undefined);
+    setPlaybackStatus('ready');
+    setPureCinema(false);
+    try {
+      channelRef.current?.postMessage({ type: 'STATE_CLEAR', blueprint: rafStateRef.current.blueprint } satisfies CompanionClearMessage);
+      localStorage.removeItem(COMPANION_SNAPSHOT_KEY);
+    } catch { /* private browsing can disable local storage */ }
+  }, []);
+
   const playSong = useCallback(
     async (song: SongItem, newQueue?: SongItem[]) => {
+      const engine = audioRef.current;
+      if (!engine) return;
+      ++selectionIntentRef.current;
+      const request = ++trackRequestRef.current;
+      const lyricRequest = ++lyricRequestRef.current;
+      const current = () => request === trackRequestRef.current && activeSongIdRef.current === song.id;
       activeSongIdRef.current = song.id;
+      engine.onStreamError = undefined;
+      engine.stop();
+      setPlaybackStatus('loading');
       setExternalSearchQuery(undefined);
       setSearchOpen(false);
+      setIsDirecting(false);
       playedKeysRef.current.add(song.id);
       playedKeysRef.current.add(makeSongKey(song.title, song.artist));
       if (playedKeysRef.current.size > 180) {
         playedKeysRef.current.clear();
         playedKeysRef.current.add(song.id);
       }
-
-      const activeQueue =
-        newQueue && newQueue.length > 0
-          ? newQueue
-          : queue.length > 0
-            ? queue
-            : [song];
-      if (newQueue && newQueue.length > 0) {
-        setQueue(newQueue);
-      } else if (queue.length === 0) {
-        setQueue([song]);
-      }
-
+      const activeQueue = newQueue?.length ? newQueue : rafStateRef.current.queue.length ? rafStateRef.current.queue : [song];
+      setQueue(activeQueue);
       setActiveSong(song);
-      setDuration(song.duration);
+      setDuration(song.fullDuration || (song.isFullTrack ? song.duration : 0));
       setLyrics([]);
+      setPlainLyrics('');
       setLyricMatchSource('none');
       setMatchedTrackInfo(undefined);
       setActiveLineIdx(-1);
@@ -450,176 +512,87 @@ const AuraStage: React.FC = () => {
       setUpcomingLineIdx(-1);
       setSecondsUntilNext(0);
       setLyricPhase('none');
-      setLyricsLoading(true);
+      setLyricsLoading(song.source !== 'demo');
       setLyricOffset(0);
       setIsSyncLocked(false);
 
-      if (song.source === 'demo') {
-        setDemoBlueprint({ ...DEMO_LOOK, palette: sculpturePalette });
-        setLyricsLoading(false);
-        audioRef.current?.setTrackBpm(112);
-        try {
-          await audioRef.current?.loadAndPlay(song.audioUrl);
-        } catch {
-          if (activeSongIdRef.current === song.id) showToast('Press Play to start the demo.');
+      if (song.source === 'original' || song.source === 'demo') {
+        const prefs = sessionVisualPrefsRef.current;
+        setOriginalBlueprint({
+          ...SCULPTURE_LOOK, palette: sculpturePalette,
+          lyricStyle: prefs.lyricStyle ?? SCULPTURE_LOOK.lyricStyle,
+          edgeStyle: prefs.edgeStyle ?? SCULPTURE_LOOK.edgeStyle,
+          particles: prefs.particles ?? SCULPTURE_LOOK.particles,
+          showSpectrum: prefs.showSpectrum ?? SCULPTURE_LOOK.showSpectrum,
+        });
+      }
+      const originalScore = song.source === 'original' ? fetchSyncedLyricsDetailed(song)
+        .catch((): LyricsFetchResult => ({ lines: [], matchSource: 'none' })) : null;
+      const sources = fullTrackSources(song);
+      const nextSource = async (resumeAt = 0, resumePlaying = true): Promise<SongItem | null> => {
+        engine.onStreamError = undefined;
+        setPlaybackStatus('loading');
+        while (current()) {
+          const { value: candidate, done } = await sources.next();
+          if (done || !current()) break;
+          try {
+            const remote = candidate.source !== 'local' && candidate.source !== 'demo';
+            const originalLength = song.fullDuration || (song.isFullTrack ? song.duration : 0);
+            await engine.loadAndPlay(candidate.audioUrl, remote ? originalLength || candidate.duration : undefined);
+          } catch (error) {
+            if (!current()) return null;
+            if (!(error instanceof DOMException && error.name === 'NotAllowedError')) {
+              engine.stop();
+              continue;
+            }
+            showToast('Press Play to start this track.');
+          }
+          if (!current()) return null;
+          engine.onStreamError = (url, elapsed) => {
+            if (!current() || url !== candidate.audioUrl) return;
+            const previouslyPlaying = rafStateRef.current.isPlaying;
+            engine.stop();
+            void nextSource(elapsed, previouslyPlaying);
+          };
+          if (resumeAt > 0) engine.seek(resumeAt);
+          if (!resumePlaying) engine.pause();
+          const measured = engine.getDuration();
+          const resolved = measured > 0 ? { ...candidate, duration: measured, fullDuration: measured } : candidate;
+          setActiveSong(resolved);
+          setDuration(resolved.duration);
+          setQueue(list => list.map(item => item.id === song.id ? resolved : item));
+          setPlaybackStatus('ready');
+          return resolved;
         }
+        if (current()) {
+          engine.stop();
+          setPlaybackStatus('unavailable');
+          setLyricsLoading(false);
+        }
+        return null;
+      };
+      const effectiveSong = await nextSource();
+      if (!effectiveSong || !current()) return;
+      if (song.source === 'original' || song.source === 'demo') {
+        const result = importedLyricsRef.current.get(song.id) ?? await originalScore;
+        if (!current()) return;
+        if (result && lyricRequest === lyricRequestRef.current) applyLyrics(effectiveSong, result);
+        engine.setTrackBpm(song.source === 'original' ? 96 : 112);
         return;
       }
 
-      // Launch lyrics, artwork extraction, and optional full-track 320kbps upgrade independently!
-      const palettePromise = extractPaletteFromArtwork(song.artworkUrl);
-      const lyricsPromise = fetchSyncedLyricsDetailed(song);
-
-      let effectiveSong = song;
-      let upgradedToFull = false;
-      if (!song.isFullTrack && song.source === 'itunes') {
-        let upgrade: SongItem | null = null;
-        if (getCustomSaavnBaseUrl()) {
-          upgrade = await Promise.race<SongItem | null>([
-            upgradeToFullSaavnTrack(song),
-            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
-          ]);
-          if (activeSongIdRef.current !== song.id) return;
-        }
-        if (!upgrade) {
-          upgrade = await Promise.race<SongItem | null>([
-            upgradeToFullYoutubeTrack(song),
-            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 3200)),
-          ]);
-          if (activeSongIdRef.current !== song.id) return;
-        }
-        if (upgrade) {
-          effectiveSong = upgrade;
-          upgradedToFull = true;
-          setActiveSong(effectiveSong);
-          setDuration(effectiveSong.duration);
-          setQueue((prev) => prev.map((item) => (item.id === song.id ? effectiveSong : item)));
-          setFeatured((prev) => prev.map((item) => (item.id === song.id ? effectiveSong : item)));
-        }
+      const palettePromise = extractPaletteFromArtwork(effectiveSong.artworkUrl);
+      if (rafStateRef.current.infiniteRadio && song.source !== 'local') {
+        const idx = activeQueue.findIndex(item => item.id === song.id);
+        if (activeQueue.length - idx <= 3) void replenishRadio(effectiveSong, activeQueue);
       }
-
-      const engine = audioRef.current;
-      if (engine) {
-        try {
-          await engine.loadAndPlay(effectiveSong.audioUrl);
-        } catch (err) {
-          if (activeSongIdRef.current !== song.id) return;
-          const isAutoplay = err instanceof DOMException && err.name === 'NotAllowedError';
-          if (isAutoplay) {
-            showToast('Click Play to start audio.');
-          } else if (upgradedToFull && song.audioUrl) {
-            // Upgraded 320kbps stream unavailable -> fall back immediately to original iTunes preview
-            effectiveSong = song;
-            upgradedToFull = false;
-            setActiveSong(effectiveSong);
-            setDuration(effectiveSong.duration);
-            try {
-              await engine.loadAndPlay(effectiveSong.audioUrl);
-              showToast('Playing calibrated 30s preview');
-            } catch {
-              showToast(`Audio stream unavailable for "${song.title}".`);
-            }
-          } else if (effectiveSong.source === 'saavn' || effectiveSong.source === 'audius') {
-            // Stream CDN failed -> fall back seamlessly to iTunes 30s preview for this song!
-            const cleanTitle = cleanTrackTitle(song.title);
-            const fallbackHits = await fetchItunesSongs(`${cleanTitle} ${song.artist}`.trim());
-            if (activeSongIdRef.current !== song.id) return;
-            if (fallbackHits.length > 0) {
-              effectiveSong = {
-                ...song,
-                audioUrl: fallbackHits[0].audioUrl,
-                duration: 30,
-                fullDuration: fallbackHits[0].fullDuration || song.fullDuration || song.duration,
-                isFullTrack: false,
-                source: 'itunes',
-              };
-              setActiveSong(effectiveSong);
-              setDuration(30);
-              try {
-                await engine.loadAndPlay(effectiveSong.audioUrl);
-                showToast('Full stream blocked — playing 30s preview');
-              } catch {
-                showToast(`Audio stream unavailable for "${song.title}".`);
-              }
-            } else {
-              showToast(`Audio stream unavailable for "${song.title}".`);
-            }
-          } else {
-            showToast(`Audio stream unavailable for "${song.title}".`);
-          }
-        }
-      }
-
-      if (rafStateRef.current.infiniteRadio) {
-        const curIdx = activeQueue.findIndex((s) => s.id === song.id);
-        const remaining = curIdx < 0 ? 0 : activeQueue.length - 1 - curIdx;
-        if (remaining <= 2) {
-          void replenishRadio(effectiveSong, activeQueue);
-        }
-      }
-
-      const lrcResult = await lyricsPromise;
-
-      // Guard against stale async result if user skipped rapidly
-      if (activeSongIdRef.current !== song.id) return;
-
-      const fetchedLyrics = lrcResult.lines;
-      audioRef.current?.setTrackBpm(estimateTrackBpm(effectiveSong, fetchedLyrics));
-      setLyrics(fetchedLyrics);
-      setLyricMatchSource(lrcResult.matchSource);
-      setMatchedTrackInfo(
-        lrcResult.matchedTrack
-          ? `${lrcResult.matchedTrack}${lrcResult.matchedArtist ? ` · ${lrcResult.matchedArtist}` : ''}`
-          : undefined
-      );
-      setLyricsLoading(false);
-
-      const saved = loadSavedOffset(effectiveSong.id, effectiveSong.isFullTrack);
-      let initialOffset = 0;
-      if (saved !== null) {
-        initialOffset = saved;
-        setIsSyncLocked(true);
-      } else if (effectiveSong.isFullTrack) {
-        initialOffset = 0;
-        setIsSyncLocked(true);
-        if (upgradedToFull && fetchedLyrics.length > 0) {
-          showToast(
-            effectiveSong.source === 'youtube'
-              ? 'Full Track · Exact 0:00 Lyric Sync'
-              : 'Full 320kbps Audio · Exact 0:00 Lyric Sync'
-          );
-        }
-      } else if (fetchedLyrics.length > 0) {
-        const calibrated = getKnownPreviewOffset(effectiveSong);
-        if (calibrated !== null) {
-          initialOffset = calibrated;
-          setIsSyncLocked(true);
-          showToast(`30s Preview · Studio-calibrated sync at ${fmtTime(calibrated)}`);
-        } else {
-          // Smart Chorus Sync: estimate 30s preview hook offset & surface 1-click Tap-to-Sync if clip starts elsewhere
-          initialOffset = detectChorusStartTime(fetchedLyrics, effectiveSong.fullDuration);
-          setIsSyncLocked(false);
-          if (initialOffset > 0) {
-            showToast(`30s Preview · Auto-synced at ${fmtTime(initialOffset)} (press L to tap-sync)`);
-          }
-        }
-      }
-      setLyricOffset(initialOffset);
-      if (fetchedLyrics.length > 0) {
-        const initCursor = computeLyricCursor(
-          fetchedLyrics,
-          audioRef.current?.getCurrentTime() || 0,
-          initialOffset
-        );
-        setActiveLineIdx(initCursor.activeLineIdx);
-        setActiveWordIdx(initCursor.activeWordIdx);
-        setUpcomingLineIdx(initCursor.upcomingLineIdx);
-        setSecondsUntilNext(initCursor.secondsUntilNext);
-        setLyricPhase(initCursor.phase);
-      }
-
+      const result = importedLyricsRef.current.get(song.id) ||
+        await fetchSyncedLyricsDetailed(effectiveSong).catch((): LyricsFetchResult => ({ lines: [], matchSource: 'none' }));
+      if (!current()) return;
+      const fetchedLyrics = result.lines;
+      if (lyricRequest === lyricRequestRef.current) applyLyrics(effectiveSong, result);
       const artworkPalette = await palettePromise;
-      if (activeSongIdRef.current !== song.id) return;
+      if (!current()) return;
 
       const applyLatestVisualPrefs = (bp: VibeBlueprint): VibeBlueprint => {
         const latestPrefs = loadUserSettings();
@@ -651,78 +624,80 @@ const AuraStage: React.FC = () => {
               song,
               lyrics: fetchedLyrics,
             });
-            if (activeSongIdRef.current === song.id && !loadUserSettings().lockPreset) {
+            if (current() && !loadUserSettings().lockPreset) {
               setMusicBlueprint(applyLatestVisualPrefs(gemBp));
             }
           } catch {
             // keep seamless auto AI
           } finally {
-            setIsDirecting(false);
+            if (current()) setIsDirecting(false);
           }
         }
       }
     },
-    [queue, geminiKey, showToast, replenishRadio, sculpturePalette]
+    [geminiKey, showToast, replenishRadio, sculpturePalette, applyLyrics]
   );
 
-  const handleManualSearchLyrics = useCallback(
-    async (customQuery: string) => {
-      if (!activeSong) return;
-      setLyricsLoading(true);
-      const res = await fetchSyncedLyricsDetailed(activeSong, customQuery);
-      if (activeSongIdRef.current !== activeSong.id) return;
-      setLyrics(res.lines);
-      setLyricMatchSource(res.matchSource);
-      setMatchedTrackInfo(
-        res.matchedTrack
-          ? `${res.matchedTrack}${res.matchedArtist ? ` · ${res.matchedArtist}` : ''}`
-          : undefined
-      );
+  const handleManualSearchLyrics = useCallback(async (query: string) => {
+    if (!activeSong) return;
+    const request = ++lyricRequestRef.current;
+    setLyricsLoading(true);
+    const result = await fetchSyncedLyricsDetailed(activeSong, query).catch((): LyricsFetchResult => ({ lines: [], matchSource: 'none' }));
+    if (request !== lyricRequestRef.current || activeSongIdRef.current !== activeSong.id) return;
+    if (!result.lines.length && !result.plainText) {
       setLyricsLoading(false);
-      if (res.lines.length > 0) {
-        audioRef.current?.setTrackBpm(estimateTrackBpm(activeSong, res.lines));
-        const isLive = activeSong.source === 'live_tab' || activeSong.source === 'live_mic';
-        let nextOffset = 0;
-        if (isLive) {
-          audioRef.current?.resetLiveClock();
-          nextOffset = 0;
-          setIsSyncLocked(false);
-        } else if (!activeSong.isFullTrack) {
-          const calibrated = getKnownPreviewOffset(activeSong);
-          if (calibrated !== null) {
-            nextOffset = calibrated;
-            setIsSyncLocked(true);
-          } else {
-            nextOffset = detectChorusStartTime(res.lines, activeSong.fullDuration);
-            setIsSyncLocked(false);
-          }
-        } else {
-          nextOffset = 0;
-          setIsSyncLocked(true);
-        }
-        setLyricOffset(nextOffset);
-        const cur = computeLyricCursor(res.lines, audioRef.current?.getCurrentTime() || 0, nextOffset);
-        setActiveLineIdx(cur.activeLineIdx);
-        setActiveWordIdx(cur.activeWordIdx);
-        setUpcomingLineIdx(cur.upcomingLineIdx);
-        setSecondsUntilNext(cur.secondsUntilNext);
-        setLyricPhase(cur.phase);
-        showToast(
-          isLive
-            ? `Loaded "${res.matchedTrack || customQuery}" — tap the line you hear to lock live sync!`
-            : `Matched lyrics: ${res.matchedTrack || customQuery}`
-        );
-      } else {
-        showToast('No lyrics found for that search.');
+      showToast('No lyrics matched that search.');
+      return;
+    }
+    if (activeSong.source === 'live_tab' || activeSong.source === 'live_mic') audioRef.current?.resetLiveClock();
+    importedLyricsRef.current.delete(activeSong.id);
+    applyLyrics(activeSong, result);
+    showToast(result.lines.length ? 'Timed lyrics loaded.' : 'Untimed lyrics are in the lyrics panel.');
+  }, [activeSong, applyLyrics, showToast]);
+
+  const handleImportLrc = useCallback(async (file: File) => {
+    if (!activeSong) return;
+    const song = activeSong;
+    const request = ++lyricRequestRef.current;
+    const current = () => request === lyricRequestRef.current && activeSongIdRef.current === song.id;
+    setLyricsLoading(true);
+    try {
+      if (file.size > 1024 * 1024) throw new Error('Choose an LRC lyrics file smaller than 1 MB.');
+      const raw = await file.text();
+      if (!current()) return;
+      const length = audioRef.current?.getDuration() || song.fullDuration || song.duration;
+      const lines = parseLrc(raw, length || 220);
+      if (!lines.length) throw new Error('This file needs LRC timestamps such as [00:12.50].');
+      if (length > 0 && lines.at(-1)!.start > length + 2) throw new Error('These timestamps extend beyond this recording.');
+      const result: LyricsFetchResult = { lines, matchSource: 'imported_lrc', matchedTrack: file.name };
+      importedLyricsRef.current.set(song.id, result);
+      if (song.source === 'live_tab' || song.source === 'live_mic') audioRef.current?.resetLiveClock();
+      applyLyrics(song, result);
+      showToast('Timed lyrics imported.');
+    } catch (error) {
+      if (current()) {
+        setLyricsLoading(false);
+        showToast(error instanceof Error ? error.message : 'Could not read this lyrics file.');
       }
-    },
-    [activeSong, showToast]
-  );
+    }
+  }, [activeSong, applyLyrics, showToast]);
+
+  const handleTogglePlayback = useCallback(() => {
+    if (!activeSong || playbackStatus === 'loading') return;
+    if (playbackStatus === 'unavailable') void playSong(activeSong, rafStateRef.current.queue);
+    else if (activeSong.source === 'live_mic' || activeSong.source === 'live_tab') {
+      // Stopping capture releases the device and returns to source selection.
+      handleGoHome();
+    } else audioRef.current?.togglePlay();
+  }, [activeSong, playbackStatus, playSong, handleGoHome]);
+  const togglePlaybackRef = useRef(handleTogglePlayback);
+  togglePlaybackRef.current = handleTogglePlayback;
 
   const playAdjacent = useCallback(
     async (dir: 1 | -1) => {
       const list = queue.length > 0 ? queue : featured;
       if (list.length === 0 || !activeSong) return;
+      const intent = ++selectionIntentRef.current;
       const idx = list.findIndex((s) => s.id === activeSong.id);
 
       if (dir === 1 && shuffle && list.length > 2) {
@@ -736,6 +711,7 @@ const AuraStage: React.FC = () => {
 
       if (dir === 1 && idx === list.length - 1 && infiniteRadio && activeSong.source !== 'demo') {
         const fresh = await replenishRadio(activeSong, list);
+        if (intent !== selectionIntentRef.current) return;
         if (fresh.length > 0) {
           const seenKeys = new Set(list.map((x) => makeSongKey(x.title, x.artist)));
           const uniqueFresh = fresh.filter((f) => !seenKeys.has(makeSongKey(f.title, f.artist)));
@@ -756,8 +732,10 @@ const AuraStage: React.FC = () => {
 
   const handleLaunchStation = useCallback(
     async (stationTitle: string, query: string) => {
+      const intent = ++selectionIntentRef.current;
       showToast(`Tuning ${stationTitle}...`);
       const songs = await launchRadioStation(query);
+      if (intent !== selectionIntentRef.current) return;
       if (songs.length === 0) {
         showToast('Could not load radio tracks right now.');
         return;
@@ -769,60 +747,48 @@ const AuraStage: React.FC = () => {
     [playSong, showToast]
   );
 
-  const handleLocalFile = useCallback(
-    (file: File) => {
-      const url = URL.createObjectURL(file);
-      const parsed = parseLocalFileName(file.name);
-      // Probe real audio duration before querying LRCLIB so duration-matching never gets penalized by a fake guess
-      const probeDuration = new Promise<number>((resolve) => {
-        const probe = new Audio();
-        let done = false;
-        const finish = (dur: number) => {
-          if (done) return;
-          done = true;
-          probe.src = '';
-          resolve(Number.isFinite(dur) && dur > 10 ? Math.round(dur) : 0);
-        };
-        const timer = window.setTimeout(() => finish(0), 1400);
-        probe.preload = 'metadata';
-        probe.onloadedmetadata = () => {
-          window.clearTimeout(timer);
-          finish(probe.duration);
-        };
-        probe.onerror = () => {
-          window.clearTimeout(timer);
-          finish(0);
-        };
-        probe.src = url;
-      });
+  const localFilesRef = useRef(new Map<string, string>());
+  useEffect(() => {
+    const retained = new Set(queue.map(song => song.id));
+    if (activeSong) retained.add(activeSong.id);
+    for (const [id, url] of localFilesRef.current) {
+      if (!retained.has(id)) {
+        URL.revokeObjectURL(url);
+        localFilesRef.current.delete(id);
+        importedLyricsRef.current.delete(id);
+      }
+    }
+  }, [queue, activeSong]);
+  useEffect(() => () => {
+    for (const url of localFilesRef.current.values()) URL.revokeObjectURL(url);
+    localFilesRef.current.clear();
+    ++selectionIntentRef.current;
+    ++trackRequestRef.current;
+    ++lyricRequestRef.current;
+  }, []);
 
-      void probeDuration.then((realDur) => {
-        const localSong: SongItem = {
-          id: `local-${Date.now()}`,
-          title: parsed.title,
-          artist: parsed.artist,
-          album: 'Local Audio',
-          duration: realDur,
-          fullDuration: realDur > 40 ? realDur : undefined,
-          artworkUrl: '',
-          audioUrl: url,
-          source: 'local',
-          isFullTrack: true,
-        };
-        void playSong(localSong, [localSong, ...queue]);
-        showToast(`Loaded "${parsed.title}" (Full Track · Exact 0:00 Sync)`);
-      });
-    },
-    [playSong, queue, showToast]
-  );
+  const handleLocalFile = useCallback((file: File) => {
+    const url = URL.createObjectURL(file);
+    const parsed = parseLocalFileName(file.name);
+    const song: SongItem = {
+      id: url, title: parsed.title, artist: parsed.artist, album: 'Local Audio', duration: 0,
+      artworkUrl: '', audioUrl: url, source: 'local', isFullTrack: true,
+    };
+    localFilesRef.current.set(song.id, url);
+    void playSong(song, [song, ...rafStateRef.current.queue]);
+  }, [playSong]);
 
   const handleStartLiveAudio = useCallback(
     async (kind: 'tab' | 'mic') => {
       const engine = audioRef.current;
       if (!engine) return;
+      const intent = ++selectionIntentRef.current;
+      const current = () => intent === selectionIntentRef.current;
       try {
-        if (kind === 'tab') await engine.startTabCapture();
-        else await engine.startMicCapture();
+        await engine.startCapture(kind, current);
+        if (!current()) return;
+        ++trackRequestRef.current;
+        ++lyricRequestRef.current;
 
         const liveItem: SongItem = {
           id: `live-${kind}-${Date.now()}`,
@@ -839,13 +805,20 @@ const AuraStage: React.FC = () => {
         setExternalSearchQuery(undefined);
         setSearchOpen(false);
         setActiveSong(liveItem);
+        setPlaybackStatus('ready');
+        setDuration(0);
         setLyrics([]);
+        setPlainLyrics('');
+        setMatchedTrackInfo(undefined);
+        setLyricMatchSource('none');
+        setLyricOffset(0);
+        setIsSyncLocked(false);
         setLyricsLoading(false);
         setIsPlaying(true);
         setMusicBlueprint((b) => ({ ...b, showSpectrum: true }));
         showToast(kind === 'tab' ? 'Live Tab Audio connected!' : 'Room Mic active!');
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Capture cancelled.');
+        if (current()) showToast(err instanceof Error ? err.message : 'Capture cancelled.');
       }
     },
     [showToast]
@@ -861,6 +834,7 @@ const AuraStage: React.FC = () => {
     });
     audioRef.current = engine;
     engine.onPlayStateChange = (playing) => setIsPlaying(playing);
+    engine.onCaptureEnded = handleGoHome;
     engine.onDurationChange = (dur) => setDuration(dur);
     engine.onEnded = () => {
       const st = rafStateRef.current;
@@ -877,15 +851,19 @@ const AuraStage: React.FC = () => {
 
     let lastDiscreteSyncKey = '';
 
-    const channel = new BroadcastChannel('aura-vibe-sync');
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel === 'function') channel = new BroadcastChannel('aura-vibe-sync');
+    } catch { /* Playback also works when the browser restricts cross-tab messaging. */ }
     channelRef.current = channel;
-    channel.onmessage = (ev: MessageEvent<CompanionCommandMessage>) => {
+    if (channel) channel.onmessage = (ev: MessageEvent<CompanionCommandMessage>) => {
       if (ev.data?.type === 'COMPANION_HELLO') {
         companionLastSeenRef.current = performance.now();
         lastDiscreteSyncKey = '';
+        wakeStageClock.current?.();
         if (!rafStateRef.current.activeSong) {
           try {
-            channel.postMessage({
+            channel?.postMessage({
               type: 'STATE_CLEAR',
               blueprint: rafStateRef.current.blueprint,
             } satisfies CompanionClearMessage);
@@ -897,7 +875,7 @@ const AuraStage: React.FC = () => {
       }
       if (ev.data?.type !== 'CMD') return;
       companionLastSeenRef.current = performance.now();
-      if (ev.data.action === 'toggle_play') audioRef.current?.togglePlay();
+      if (ev.data.action === 'toggle_play') togglePlaybackRef.current();
       else if (ev.data.action === 'prev') void playAdjacentRef.current(-1);
       else if (ev.data.action === 'next') void playAdjacentRef.current(1);
     };
@@ -931,18 +909,32 @@ const AuraStage: React.FC = () => {
     let lastSnapshotMs = 0;
     let lastCssColorMs = 0;
     let rafId = 0;
+    let clockTimer = 0;
+    let lastCompanionCheck = -Infinity;
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+    function scheduleClock() {
+      if (rafId || clockTimer || !rafStateRef.current.activeSong) return;
+      if (document.hidden) {
+        if (performance.now() - companionLastSeenRef.current < 8500) {
+          clockTimer = window.setTimeout(() => { clockTimer = 0; tick(performance.now()); }, 500);
+        }
+      } else if (engine.isPlaying()) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        clockTimer = window.setTimeout(() => { clockTimer = 0; rafId = requestAnimationFrame(tick); }, 140);
+      }
+    }
 
     const tick = (now: number) => {
-      rafId = requestAnimationFrame(tick);
-      if (document.hidden) {
-        prevNow = now;
-        return;
-      }
+      rafId = 0;
+      const s = rafStateRef.current;
+      if (!s.activeSong) return;
+      scheduleClock();
+      if (now - prevNow < (motion.matches ? 32 : 15)) return;
       const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) * 0.001));
       prevNow = now;
 
-      const s = rafStateRef.current;
-      if (!s.activeSong) return;
       const rawPulse = engine.samplePulse(dt);
 
       const atk = 1 - Math.exp(-22 * dt);
@@ -1062,14 +1054,15 @@ const AuraStage: React.FC = () => {
       let curLineIdx = s.activeLineIdx;
       let curUpIdx = s.upcomingLineIdx;
 
-      if (s.lyrics.length > 0) {
-        const cursor = computeLyricCursor(s.lyrics, curSec, s.lyricOffset);
+      const stageCues = getStageCues(s.lyrics, s.activeSong?.source, s.blueprint.lyricStyle);
+      if (stageCues.length > 0) {
+        const cursor = computeLyricCursor(stageCues, curSec, s.lyricOffset);
         ap.lineProgress = cursor.lineProgress;
         ap.wordProgress = cursor.wordProgress;
 
         const lineChanged = cursor.activeLineIdx !== s.activeLineIdx;
         const wordChanged = cursor.activeWordIdx !== s.activeWordIdx;
-        if ((lineChanged || wordChanged) && cursor.activeLineIdx >= 0 && engine.isPlaying()) {
+        if ((lineChanged || wordChanged) && cursor.activeWordIdx >= 0 && engine.isPlaying()) {
           engine.notifyVocalImpulse(lineChanged ? 0.95 : 0.65, lineChanged);
         }
 
@@ -1106,21 +1099,22 @@ const AuraStage: React.FC = () => {
         ap.wordProgress = 0;
       }
 
-      if (s.activeSong) {
+      const companionActive = companionLastSeenRef.current > 0 && now - companionLastSeenRef.current < 8500;
+      if (now - lastCompanionCheck >= (companionActive ? 50 : 200) || !lastDiscreteSyncKey) {
+        lastCompanionCheck = now;
         const playingNow = engine.isPlaying();
         const curText =
           curLineIdx >= 0
-            ? s.lyrics[curLineIdx]?.text || ''
+            ? stageCues[curLineIdx]?.text || ''
             : curUpIdx >= 0
-              ? s.lyrics[curUpIdx]?.text || ''
+              ? stageCues[curUpIdx]?.text || ''
               : '';
         const nextText =
-          curLineIdx >= 0 && curLineIdx + 1 < s.lyrics.length
-            ? s.lyrics[curLineIdx + 1]?.text
+          curLineIdx >= 0 && curLineIdx + 1 < stageCues.length
+            ? stageCues[curLineIdx + 1]?.text
             : undefined;
         const discreteKey = `${s.activeSong.id}|${Math.round(durSec)}|${s.activeSong.artworkUrl}|${playingNow ? 1 : 0}|${curText}|${nextText || ''}|${s.blueprint.moodName}|${s.blueprint.lyricStyle}|${s.sculptureForm}|${s.blueprint.edgeStyle}|${s.blueprint.palette.primary}|${s.blueprint.palette.secondary}|${s.blueprint.palette.accent}`;
         const discreteChanged = discreteKey !== lastDiscreteSyncKey;
-        const companionActive = now - companionLastSeenRef.current < 8500;
         const shouldBroadcast = discreteChanged || (companionActive && now - lastCompanionMs > 55);
         const shouldSnapshot = discreteChanged || (now - lastSnapshotMs > 2500 && playingNow);
 
@@ -1140,6 +1134,10 @@ const AuraStage: React.FC = () => {
             blueprint: s.blueprint,
             sculptureForm: s.sculptureForm,
             currentTime: curSec,
+            demoCues: s.activeSong.source === 'demo' && !s.lyrics.length && s.blueprint.lyricStyle === 'star_map',
+            spotlightCue: s.blueprint.lyricStyle === 'star_map' && s.lyricPhase === 'active'
+              ? getSpotlightCue(stageCues, s.activeSong.id, curLineIdx, s.activeWordIdx) : undefined,
+            lyricOffset: s.lyricOffset,
             isPlaying: playingNow,
             currentLineText: curText,
             nextLineText: nextText,
@@ -1151,7 +1149,7 @@ const AuraStage: React.FC = () => {
           };
           if (shouldBroadcast) {
             lastCompanionMs = now;
-            channel.postMessage(msg);
+            channel?.postMessage(msg);
           }
           if (shouldSnapshot) {
             lastDiscreteSyncKey = discreteKey;
@@ -1166,13 +1164,37 @@ const AuraStage: React.FC = () => {
       }
     };
 
-    rafId = requestAnimationFrame(tick);
+    function wakeClock() {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(clockTimer);
+      rafId = 0;
+      clockTimer = 0;
+      if (!rafStateRef.current.activeSong) {
+        lastDiscreteSyncKey = '';
+        lastTimeStr = '';
+        lastSeekScale = -1;
+        return;
+      }
+      if (document.hidden) scheduleClock();
+      else rafId = requestAnimationFrame(tick);
+    }
+    wakeStageClock.current = wakeClock;
+    document.addEventListener('visibilitychange', wakeClock);
+    wakeClock();
     return () => {
       cancelAnimationFrame(rafId);
-      channel.close();
+      window.clearTimeout(clockTimer);
+      document.removeEventListener('visibilitychange', wakeClock);
+      wakeStageClock.current = null;
+      channel?.close();
+      channelRef.current = null;
       engine.dispose();
     };
   }, []);
+
+  useEffect(() => {
+    wakeStageClock.current?.();
+  }, [activeSong, isPlaying, lyricOffset, lyrics, blueprint, sculptureForm]);
 
   const handleRecordClip = useCallback(() => {
     if (recordingSec !== null) return;
@@ -1224,7 +1246,9 @@ const AuraStage: React.FC = () => {
       }
       const stageCanvas = document.querySelector('canvas[data-aura-stage-canvas="true"]') as HTMLCanvasElement | null;
       if (stageCanvas) {
-        ctx.drawImage(stageCanvas, 0, 0, w, h);
+        const rect = stageCanvas.getBoundingClientRect();
+        const sx = w / window.innerWidth, sy = h / window.innerHeight;
+        ctx.drawImage(stageCanvas, rect.left * sx, rect.top * sy, rect.width * sx, rect.height * sy);
       } else if (snap.activeSong) {
         // Composite live DOM visual world (Apple UI, Fisheye, Kinetic, Liquid, Serif, Code) cleanly into video!
         const line = snap.activeLineIdx >= 0 ? snap.lyrics[snap.activeLineIdx] : null;
@@ -1398,7 +1422,7 @@ const AuraStage: React.FC = () => {
       if (markLocked) setIsSyncLocked(true);
       const song = rafStateRef.current.activeSong;
       if (song) saveOffset(song.id, song.isFullTrack, rounded);
-      const curLyrics = rafStateRef.current.lyrics;
+      const curLyrics = getStageCues(rafStateRef.current.lyrics, song?.source, rafStateRef.current.blueprint.lyricStyle);
       if (curLyrics.length > 0) {
         const cur = computeLyricCursor(curLyrics, audioRef.current?.getCurrentTime() || 0, rounded);
         rafStateRef.current.activeLineIdx = cur.activeLineIdx;
@@ -1429,10 +1453,9 @@ const AuraStage: React.FC = () => {
   }, [showToast]);
   const handleSeekToLine = useCallback(
     (sec: number) => {
-      audioRef.current?.seek(sec);
-      applySyncedOffset(0, undefined, true);
+      audioRef.current?.seek(sec - rafStateRef.current.lyricOffset);
     },
-    [applySyncedOffset]
+    []
   );
   const handleSyncLineHere = useCallback(
     (lineStartSec: number) => {
@@ -1538,11 +1561,16 @@ const AuraStage: React.FC = () => {
   const handleSaveGeminiKey = useCallback(() => {
     const clean = keyDraft.trim();
     setGeminiKey(clean);
-    if (clean) localStorage.setItem('aura_gemini_key', clean);
-    else localStorage.removeItem('aura_gemini_key');
+    try {
+      if (clean) localStorage.setItem('aura_gemini_key', clean);
+      else localStorage.removeItem('aura_gemini_key');
+    } catch {
+      showToast(clean ? 'API key is available for this session.' : 'API key cleared for this session.');
+      return;
+    }
     setKeySaved(true);
     setTimeout(() => setKeySaved(false), 1500);
-  }, [keyDraft]);
+  }, [keyDraft, showToast]);
   const handleSaveSaavnUrl = useCallback(() => {
     const savedUrl = setCustomSaavnBaseUrl(saavnUrlDraft);
     setSaavnUrlDraft(savedUrl || '');
@@ -1564,7 +1592,7 @@ const AuraStage: React.FC = () => {
       if (e.code === 'Space' && tag === 'BUTTON') return;
       if (e.code === 'Space' && activeSong) {
         e.preventDefault();
-        audioRef.current?.togglePlay();
+        togglePlaybackRef.current();
       } else if (e.key === 'f' || e.key === 'F') {
         toggleFullscreen();
       } else if (e.key === 'c' || e.key === 'C') {
@@ -1596,7 +1624,7 @@ const AuraStage: React.FC = () => {
     activeSong &&
     activeSong.source !== 'live_tab' &&
     activeSong.source !== 'live_mic' &&
-    (blueprint.lyricStyle === 'constellation' ||
+    (blueprint.lyricStyle === 'star_map' || blueprint.lyricStyle === 'constellation' ||
       blueprint.lyricStyle === 'branches' ||
       blueprint.lyricStyle === 'web' ||
       blueprint.lyricStyle === 'tunnel' ||
@@ -1609,9 +1637,9 @@ const AuraStage: React.FC = () => {
     <div
       ref={rootRef}
       className="relative w-full h-full bg-black text-white overflow-hidden"
-      onMouseMove={wakeChrome}
-      onTouchStart={wakeChrome}
-      onFocusCapture={wakeChrome}
+      onMouseMove={activeSong ? wakeChrome : undefined}
+      onTouchStart={activeSong ? wakeChrome : undefined}
+      onFocusCapture={activeSong ? wakeChrome : undefined}
       onClick={() => {
         if (pureCinema) setPureCinema(false);
       }}
@@ -1658,6 +1686,7 @@ const AuraStage: React.FC = () => {
         >
           <LumnEdgeCanvas
             edgeStyle={blueprint.edgeStyle}
+            animated={isPlaying}
             palette={blueprint.palette}
             audioPulseRef={audioPulseRef}
           />
@@ -1705,6 +1734,8 @@ const AuraStage: React.FC = () => {
           form={sculptureForm}
           palette={sculpturePalette}
           onForm={setSculptureForm}
+          onOriginal={() => void playSong(NIGHT_SIGNAL, [NIGHT_SIGNAL, ...featured])}
+          originalDuration={fmtTime(NIGHT_SIGNAL.duration)}
           onDemo={() => void playSong(DEMO_TRACK, [DEMO_TRACK, ...featured])}
           onPlay={song => void playSong(song, featured)}
           onRetry={() => {
@@ -1729,79 +1760,34 @@ const AuraStage: React.FC = () => {
           ==================================================================== */}
       {activeSong && (
         <>
-          {/* Elevated Top Bar (sits above drawers & toast when searching!) */}
-          <div
-            className={`fixed top-4 sm:top-5 inset-x-3 sm:inset-x-5 ${searchOpen ? 'z-[88]' : 'z-[60]'} flex items-center justify-between gap-2 sm:gap-3 transition-all duration-700 ease-apple ${
-              chromeVisible && !pureCinema
-                ? 'opacity-100 translate-y-0'
-                : 'opacity-0 -translate-y-4 pointer-events-none'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                activeSongIdRef.current = null;
-                audioRef.current?.pause();
-                setActiveSong(null);
-                setLyricsLoading(false);
-                setIsDirecting(false);
-                setVibePanelOpen(false);
-                setLyricsDrawerOpen(false);
-                setSearchOpen(false);
-                setExternalSearchQuery(undefined);
-                try {
-                  channelRef.current?.postMessage({
-                    type: 'STATE_CLEAR',
-                    blueprint: rafStateRef.current.blueprint,
-                  } satisfies CompanionClearMessage);
-                  localStorage.removeItem(COMPANION_SNAPSHOT_KEY);
-                } catch {
-                  // ignore
-                }
-              }}
-              className="oled-pill flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-full hover:border-white/25 transition-all cursor-pointer shrink-0 group"
-              title="Back to Home"
-            >
-              <span
-                className="w-2 h-2 rounded-full"
-                style={{ backgroundColor: primary, boxShadow: `0 0 12px ${primary}` }}
-              />
-              <span className="font-display text-xs font-bold tracking-[0.22em] text-white/90">AURA</span>
+          <header className="stage-head" data-chrome={chromeVisible && !pureCinema}
+            data-search-open={searchOpen} data-cinema={pureCinema} inert={pureCinema}>
+            <button type="button" className="stage-home" onClick={handleGoHome}
+              title="Back to Home" aria-label="Back to Home">
+              <ChevronLeft size={17} strokeWidth={2} /><span>AURA</span>
             </button>
-
-            <SearchBar
-              compact
-              accentColor={primary}
-              onSelectSong={handleSelectSearchSong}
-              onAddToQueue={handleAddSearchSongToQueue}
-              onUploadLocalFile={handleLocalFile}
-              onDropdownToggle={setSearchOpen}
-            />
-
-            <button
-              type="button"
-              onClick={() => setVibePanelOpen((v) => !v)}
-              className="oled-pill px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-full flex items-center gap-1.5 sm:gap-2 text-xs hover:border-white/25 transition-all cursor-pointer shrink-0"
-              style={vibePanelOpen ? { borderColor: primary } : undefined}
-              title="Open AURA Studio"
-            >
-              {isDirecting ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: primary }} />
-              ) : (
-                <span
-                  className="w-3 h-3 rounded-full shrink-0 border border-white/25"
-                  style={{
-                    background: `linear-gradient(135deg, ${primary}, ${blueprint.palette.secondary})`,
-                    boxShadow: `0 0 10px ${primary}88`,
-                  }}
-                />
-              )}
-              <span className="hidden md:inline font-grotesk font-medium text-white/90 max-w-[140px] truncate">
-                {blueprint.moodName}
-              </span>
-              <Sliders className="w-3 h-3 text-white/45" />
-            </button>
-          </div>
+            <SearchBar compact accentColor="#bea9ff" onSelectSong={handleSelectSearchSong}
+              onAddToQueue={handleAddSearchSongToQueue} onUploadLocalFile={handleLocalFile}
+              onDropdownToggle={setSearchOpen} />
+            <div className="stage-head-actions">
+              <StageDisclosure label="Choose visual world" group="Visual world" className="stage-worlds"
+                icon={<Layers3 size={17} />} disabled={pureCinema}
+                text={LYRIC_STYLES.find(option => option.id === blueprint.lyricStyle)?.label}>
+                {LYRIC_STYLES.map(option => (
+                  <button type="button" key={option.id} aria-pressed={blueprint.lyricStyle === option.id}
+                    onClick={() => updateVisualSetting({ lyricStyle: option.id })}>
+                    {option.label}{blueprint.lyricStyle === option.id && <Check size={14} />}
+                  </button>
+                ))}
+              </StageDisclosure>
+              <button type="button" className="stage-studio-button" title="Open AURA Studio"
+                aria-label="Open AURA Studio" aria-expanded={vibePanelOpen}
+                onClick={() => { setLyricsDrawerOpen(false); setVibePanelOpen(value => !value); }}>
+                {isDirecting ? <Loader2 size={16} className="animate-spin" /> : <Sliders size={16} />}
+                <span>Studio</span>
+              </button>
+            </div>
+          </header>
 
           {/* Left Interactive Lyrics Timeline + Manual Match + Tap-to-Sync + Queue Drawer */}
           <LyricsTimelineDrawer
@@ -1811,6 +1797,8 @@ const AuraStage: React.FC = () => {
             lyrics={lyrics}
             lyricsLoading={lyricsLoading}
             lyricMatchSource={lyricMatchSource}
+            plainLyrics={plainLyrics}
+            onImportLrc={handleImportLrc}
             matchedTrackInfo={matchedTrackInfo}
             activeLineIdx={activeLineIdx}
             lyricOffset={lyricOffset}
@@ -1825,7 +1813,7 @@ const AuraStage: React.FC = () => {
             onAdjustOffset={handleAdjustOffset}
             onSetExactOffset={handleSetExactOffset}
             onResetOffset={handleResetOffset}
-            onReplayTrack={handleReplayTrack}
+            onReplayTrack={playbackStatus === 'ready' ? handleReplayTrack : undefined}
             onManualSearchLyrics={handleManualLyricsSearch}
             onPlayFromQueue={handlePlayFromQueue}
             onRemoveFromQueue={handleRemoveFromQueue}
@@ -1850,7 +1838,11 @@ const AuraStage: React.FC = () => {
             </div>
           </div>
 
-          {/* Centerpiece: 12 Visual Worlds (Apple UI, Constellation, Fisheye, Branches, Web, etc.) */}
+          <section className="stage-workspace" data-cinema={pureCinema}
+            data-provider={activeSong.source} aria-label="Listening stage">
+          <div className="stage-scene">
+          <div className="stage-visual" hidden={playbackStatus !== 'ready'}>
+          <React.Suspense fallback={<div className="stage-source-state" role="status">Opening visual world…</div>}>
           <LyricsStage
             sculptureForm={sculptureForm}
             onFormChange={setSculptureForm}
@@ -1864,332 +1856,115 @@ const AuraStage: React.FC = () => {
             secondsUntilNext={secondsUntilNext}
             phase={lyricPhase}
             blueprint={blueprint}
-            isPlaying={isPlaying}
+            isPlaying={isPlaying && playbackStatus === 'ready'}
             visualIcons={visualIcons}
             audioPulseRef={audioPulseRef}
             onJumpToTime={handleJumpToTime}
             onOpenLyricsSearch={handleOpenLyricsSearch}
           />
-
-          {/* Universal 120fps Mirrored Horizon Spectrum across ALL Visual Worlds */}
+          </React.Suspense>
+          </div>
+          {playbackStatus !== 'ready' && <section className="stage-source-state" aria-live="polite">
+            <div className="stage-source-art" aria-hidden="true">
+              <Music2 size={38} strokeWidth={1} />
+              {activeSong.artworkUrl && <img src={activeSong.artworkUrl} alt=""
+                onError={event => { event.currentTarget.hidden = true; }} />}
+            </div>
+            <h1>{activeSong.title}</h1>
+            <p>{playbackStatus === 'loading' ? 'Finding the full track…' : 'Full track unavailable'}</p>
+            {playbackStatus === 'unavailable' && <div className="stage-source-actions">
+              <button onClick={handleTogglePlayback}>Try again</button>
+              <label><Upload size={15} /> Open audio file<input className="sr-only" type="file" accept="audio/*"
+                onChange={event => { const file = event.target.files?.[0]; if (file) handleLocalFile(file); event.target.value = ''; }} /></label>
+            </div>}
+          </section>}
           <SpectrumHorizon
-            visible={blueprint.showSpectrum}
+            visible={playbackStatus === 'ready' && blueprint.showSpectrum}
             palette={blueprint.palette}
             audioPulseRef={audioPulseRef}
           />
+          </div>
+          <div id="aura-video-source" aria-label="YouTube video player" />
+          </section>
 
-          {/* Bottom Floating Dock + 12 Visual World Pills */}
-          <div
-            className={`stage-transport fixed bottom-5 left-1/2 -translate-x-1/2 z-30 w-[min(96vw,960px)] transition-all duration-700 ease-apple ${
-              chromeVisible && !pureCinema
-                ? 'opacity-100 translate-y-0'
-                : 'opacity-0 translate-y-5 pointer-events-none'
-            }`}
-          >
-            {/* 12 Visual World Pills */}
-            <div className="world-picker no-scrollbar" role="group" aria-label="Visual world">
-              {LYRIC_STYLES.map((opt) => {
-                const active = blueprint.lyricStyle === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => updateVisualSetting({ lyricStyle: opt.id })}
-                    className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-grotesk transition-all duration-300 ease-apple cursor-pointer ${
-                      active ? 'text-black font-semibold' : 'oled-pill text-white/65 hover:text-white'
-                    }`}
-                    style={active ? { backgroundColor: primary, boxShadow: `0 0 18px ${primary}77` } : undefined}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="transport-panel oled-surface rounded-2xl px-4 py-3 flex flex-col gap-2">
-              {activeSong.source !== 'live_tab' && activeSong.source !== 'live_mic' && (
-                <div className="flex items-center gap-3 text-[10px] font-mono-code text-white/45">
-                  <span ref={timeLabelRef} className="w-8 text-right tabular-nums">
-                    0:00
-                  </span>
-                  <div
-                    data-aura-seekbar="true"
-                    className="relative flex-1 h-2 rounded-full bg-white/10 cursor-pointer group flex items-center"
-                    onMouseMove={(e) => {
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                      const dur = audioRef.current?.getDuration() || duration;
-                      if (dur > 0) setSeekHover({ pct: pct * 100, sec: pct * dur });
-                    }}
-                    onMouseLeave={() => setSeekHover(null)}
-                    onClick={(e) => {
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                      const dur = audioRef.current?.getDuration() || duration;
-                      if (dur > 0) audioRef.current?.seek(pct * dur);
-                    }}
-                  >
-                    {seekHover && (
-                      <div
-                        className="absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded-md bg-black/90 border border-white/20 text-[10px] text-white pointer-events-none"
-                        style={{ left: `${seekHover.pct}%` }}
-                      >
-                        {fmtTime(seekHover.sec)}
-                      </div>
-                    )}
-                    <div
-                      ref={seekFillRef}
-                      className="w-full h-1.5 rounded-full origin-left transition-[height] group-hover:h-2 will-change-transform"
-                      style={{
-                        transform: 'scaleX(0)',
-                        background: `linear-gradient(90deg, ${primary}, ${blueprint.palette.accent})`,
-                      }}
-                    />
-                    <input
-                      ref={seekInputRef}
-                      type="range"
-                      aria-label="Seek playback"
-                      min={0}
-                      max={duration || 1}
-                      step={1}
-                      defaultValue={0}
-                      onChange={e => audioRef.current?.seek(Number(e.currentTarget.value))}
-                      onClick={e => e.stopPropagation()}
-                      className="seek-control"
-                    />
-                  </div>
-                  <span className="w-8 tabular-nums">{fmtTime(duration)}</span>
-                  {lyrics.length > 0 && (
-                    <div className="hidden sm:flex items-center gap-1">
-                      <div className="flex items-center gap-0.5 bg-white/[0.06] rounded-md px-1.5 py-0.5 text-[9px] text-white/65">
-                        <button
-                          type="button"
-                          onClick={() => handleAdjustOffset(-0.5)}
-                          className="hover:text-white cursor-pointer"
-                          title="Delay lyrics -0.5s ([)"
-                        >
-                          <Minus className="w-2.5 h-2.5" />
-                        </button>
-                        <span className="px-1">{lyricOffset >= 0 ? `+${lyricOffset.toFixed(1)}s` : `${lyricOffset.toFixed(1)}s`}</span>
-                        <button
-                          type="button"
-                          onClick={() => handleAdjustOffset(0.5)}
-                          className="hover:text-white cursor-pointer"
-                          title="Advance lyrics +0.5s (])"
-                        >
-                          <Plus className="w-2.5 h-2.5" />
-                        </button>
-                      </div>
-                      {!activeSong.isFullTrack && (
-                        <button
-                          type="button"
-                          onClick={() => setLyricsDrawerOpen(true)}
-                          className={`flex items-center gap-1 rounded-md px-2 py-0.5 text-[9px] font-semibold cursor-pointer transition-colors ${
-                            isSyncLocked
-                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/25'
-                              : 'bg-white/[0.09] hover:bg-white/[0.18] text-white border border-white/15'
-                          }`}
-                          title="30s Preview: tap the lyric line you hear to lock exact sync (L)"
-                        >
-                          <Crosshair className="w-2.5 h-2.5" style={{ color: isSyncLocked ? '#34d399' : primary }} />
-                          <span>{isSyncLocked ? 'Synced' : 'Tap-Sync'}</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
+          <footer className="stage-transport" aria-label="Playback controls" data-chrome={chromeVisible && !pureCinema}
+            data-cinema={pureCinema} inert={pureCinema}>
+            <div className="stage-controls">
+              <div className="stage-track">
+                <div className="stage-art" aria-hidden="true"><Music2 size={17} />
+                  {activeSong.artworkUrl && <img key={activeSong.artworkUrl} src={activeSong.artworkUrl} alt=""
+                    onError={event => { event.currentTarget.hidden = true; }} />}
                 </div>
-              )}
-
-              <div className="flex items-center justify-between gap-2 sm:gap-3">
-                {/* Song Thumbnail + Crisp Title/Artist */}
-                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
-                  <div
-                    className="hidden min-[420px]:block w-9 h-9 sm:w-10 sm:h-10 rounded-lg overflow-hidden bg-zinc-900 shrink-0 border border-white/10"
-                    style={{ boxShadow: `0 0 16px ${primary}44` }}
-                  >
-                    {activeSong.artworkUrl ? (
-                      <img src={activeSong.artworkUrl} alt={activeSong.title} className="w-full h-full object-cover" />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center">
-                        <Music2 className="w-4 h-4 text-white/30" />
-                      </div>
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs sm:text-sm font-medium text-white truncate">{activeSong.title}</span>
-                      <span className="hidden sm:inline text-[9px] font-mono-code px-1.5 py-0.5 rounded bg-white/[0.07] text-white/55 shrink-0">
-                        {activeSong.isFullTrack ? 'FULL' : '30s'}
-                      </span>
-                    </div>
-                    <div className="text-[11px] sm:text-xs text-white/50 truncate">{activeSong.artist}</div>
-                  </div>
+                <div className="stage-track-name">
+                  <strong title={activeSong.title}>{activeSong.title}</strong><small>{activeSong.artist}</small>
                 </div>
-
-                {/* Transport */}
-                <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !shuffle;
-                      setShuffle(next);
-                      saveUserSettings({ shuffle: next });
-                      showToast(next ? 'Shuffle ON' : 'Shuffle OFF');
-                    }}
-                    className={`hidden md:flex p-2 rounded-xl transition-colors cursor-pointer ${
-                      shuffle ? 'text-black' : 'text-white/45 hover:text-white hover:bg-white/[0.08]'
-                    }`}
-                    style={shuffle ? { backgroundColor: primary } : undefined}
-                    title="Shuffle Queue"
-                  >
-                    <Shuffle className="w-3.5 h-3.5" />
+                {playbackStatus === 'ready' && <span className="stage-source-tag">
+                  {activeSong.source === 'demo' ? 'Demo' : activeSong.source.startsWith('live_') ? 'Live' : 'Full'}
+                </span>}
+              </div>
+              <div className="stage-playback">
+                <button type="button" title="Previous" aria-label="Previous" onClick={() => void playAdjacent(-1)}><SkipBack /></button>
+                <button type="button" className="stage-play" title="Play / Pause (Space)"
+                  aria-label={playbackStatus === 'unavailable' ? 'Retry full track' : activeSong.source.startsWith('live_') ? 'Stop live input' : isPlaying ? 'Pause' : 'Play'}
+                  disabled={playbackStatus === 'loading'} onClick={handleTogglePlayback}>
+                  {playbackStatus === 'loading' ? <Loader2 className="animate-spin" /> : isPlaying ? <Pause /> : <Play />}
+                </button>
+                <button type="button" title="Next" aria-label="Next" onClick={() => void playAdjacent(1)}><SkipForward /></button>
+              </div>
+              <div className="stage-tools">
+                <div className="stage-volume">
+                  <button type="button" onClick={toggleMute} title={muted ? 'Unmute' : 'Mute'}>
+                    {muted || volume === 0 ? <VolumeX /> : <Volume2 />}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !repeatOne;
-                      setRepeatOne(next);
-                      saveUserSettings({ repeatOne: next });
-                      showToast(next ? 'Repeat Current Track ON' : 'Repeat One OFF');
-                    }}
-                    className={`hidden sm:flex p-2 rounded-xl transition-colors cursor-pointer ${
-                      repeatOne ? 'text-black' : 'text-white/45 hover:text-white hover:bg-white/[0.08]'
-                    }`}
-                    style={repeatOne ? { backgroundColor: primary } : undefined}
-                    title="Repeat Current Song"
-                  >
-                    <Repeat1 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void playAdjacent(-1)}
-                    className="p-2 rounded-xl text-white/65 hover:text-white hover:bg-white/[0.08] cursor-pointer"
-                    title="Previous"
-                  >
-                    <SkipBack className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => audioRef.current?.togglePlay()}
-                    className="w-9 h-9 rounded-full flex items-center justify-center text-black hover:scale-105 transition-transform cursor-pointer"
-                    style={{ backgroundColor: primary, boxShadow: `0 0 18px ${primary}88` }}
-                    title="Play / Pause (Space)"
-                  >
-                    {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void playAdjacent(1)}
-                    className="p-2 rounded-xl text-white/65 hover:text-white hover:bg-white/[0.08] cursor-pointer"
-                    title="Next"
-                  >
-                    <SkipForward className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !infiniteRadio;
-                      setInfiniteRadio(next);
-                      saveUserSettings({ infiniteRadio: next });
-                      showToast(next ? '∞ Non-Stop Radio Autoplay ON' : '∞ Autoplay OFF');
-                    }}
-                    className={`hidden sm:flex p-2 rounded-xl transition-colors cursor-pointer ${
-                      infiniteRadio ? 'text-white bg-white/[0.1]' : 'text-white/40 hover:text-white hover:bg-white/[0.08]'
-                    }`}
-                    style={infiniteRadio ? { color: primary } : undefined}
-                    title="Infinite Radio Autoplay (Never loops same songs)"
-                  >
-                    <InfinityIcon className="w-3.5 h-3.5" />
-                  </button>
+                  <input type="range" aria-label="Volume" min={0} max={1} step={0.01} value={muted ? 0 : volume}
+                    onChange={event => updateVolume(Number(event.currentTarget.value))} />
                 </div>
-
-                {/* Utility Buttons */}
-                <div className="flex items-center justify-end gap-1 flex-1">
-                  <div className="hidden sm:flex items-center gap-1.5 mr-1">
-                    <button
-                      type="button"
-                      onClick={toggleMute}
-                      className="p-1.5 text-white/55 hover:text-white cursor-pointer"
-                      title={muted ? 'Unmute' : 'Mute'}
-                    >
-                      {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                <button type="button" className="stage-queue" title="Lyrics Timeline, Tap-to-Sync & Queue (L)"
+                  aria-label="Lyrics and queue" aria-expanded={lyricsDrawerOpen}
+                  onClick={() => { setVibePanelOpen(false); setLyricsDrawerOpen(value => !value); }}>
+                  <ListMusic /><span>Lyrics &amp; queue</span>
+                </button>
+                <StageDisclosure label="More player controls" group="Player options" icon={<Ellipsis />}
+                  disabled={pureCinema} className="stage-more">
+                  <button type="button" data-keep-open aria-pressed={shuffle} title="Shuffle Queue"
+                    onClick={() => { setShuffle(!shuffle); saveUserSettings({ shuffle: !shuffle }); }}>
+                    <Shuffle /> Shuffle queue {shuffle && <Check className="option-check" />}
+                  </button>
+                  <button type="button" data-keep-open aria-pressed={repeatOne} title="Repeat Current Song"
+                    onClick={() => { setRepeatOne(!repeatOne); saveUserSettings({ repeatOne: !repeatOne }); }}>
+                    <Repeat1 /> Repeat track {repeatOne && <Check className="option-check" />}
+                  </button>
+                  <button type="button" data-keep-open aria-pressed={infiniteRadio} title="Infinite Radio Autoplay"
+                    onClick={handleToggleInfiniteRadio}><InfinityIcon /> Endless radio {infiniteRadio && <Check className="option-check" />}</button>
+                  <div className="stage-mobile-volume">
+                    <button type="button" data-keep-open title={muted ? 'Unmute' : 'Mute'} onClick={toggleMute}>
+                      {muted || volume === 0 ? <VolumeX /> : <Volume2 />}
                     </button>
-                    <input
-                      type="range"
-                      aria-label="Volume"
-                      min={0}
-                      max={1}
-                      step={0.01}
-                      value={muted ? 0 : volume}
-                      onChange={(e) => updateVolume(parseFloat(e.target.value))}
-                      className="aura-slider w-16"
-                    />
-                    <span className="text-[10px] font-mono-code text-white/55 tabular-nums w-7 text-right">
-                      {Math.round((muted ? 0 : volume) * 100)}%
-                    </span>
+                    <label>Volume <input type="range" aria-label="Player volume" min={0} max={1} step={0.01}
+                      value={muted ? 0 : volume} onChange={e => updateVolume(Number(e.currentTarget.value))} /></label>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setLyricsDrawerOpen((v) => !v)}
-                    className={`p-1.5 sm:p-2 rounded-xl transition-colors cursor-pointer ${
-                      lyricsDrawerOpen ? 'text-black' : 'bg-white/[0.06] hover:bg-white/[0.12] text-white/75 hover:text-white'
-                    }`}
-                    style={lyricsDrawerOpen ? { backgroundColor: primary } : undefined}
-                    title="Lyrics Timeline, Tap-to-Sync & Queue (L)"
-                  >
-                    <ListMusic className="w-4 h-4" />
+                  {lyrics.length > 0 && <div className="stage-offset">
+                    <span>Lyric offset</span>
+                    <button type="button" data-keep-open title="Delay lyrics -0.5s ([)" onClick={() => handleAdjustOffset(-0.5)}><Minus /></button>
+                    <output>{lyricOffset >= 0 ? '+' : ''}{lyricOffset.toFixed(1)}s</output>
+                    <button type="button" data-keep-open title="Advance lyrics +0.5s (])" onClick={() => handleAdjustOffset(0.5)}><Plus /></button>
+                  </div>}
+                  <button type="button" onClick={handleRecordClip} disabled={recordingSec !== null || playbackStatus !== 'ready'} title="Export 10s Reel Clip (.webm)">
+                    <Video /> {recordingSec !== null ? 'Recording · ' + recordingSec + 's' : 'Export 10s clip'}
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={handleRecordClip}
-                    disabled={recordingSec !== null}
-                    className={`p-1.5 sm:p-2 rounded-xl transition-colors cursor-pointer flex items-center gap-1 text-[10px] font-mono-code ${
-                      recordingSec !== null
-                        ? 'bg-red-500 text-white animate-pulse'
-                        : 'bg-white/[0.06] hover:bg-white/[0.12] text-white/75 hover:text-white'
-                    }`}
-                    title="Export 10s Reel Clip (.webm)"
-                  >
-                    <Video className="w-4 h-4" />
-                    {recordingSec !== null && <span>{recordingSec}s</span>}
+                  <button type="button" title="Pure Zero-UI Cinema Mode (H)"
+                    onClick={event => { event.stopPropagation(); setPureCinema(true); }}><EyeOff /> Cinema mode</button>
+                  <button type="button" onClick={openCompanion} title="Dual-Monitor Companion Screen (C)"><MonitorSmartphone /> Second screen</button>
+                  <button type="button" onClick={toggleFullscreen} title="Fullscreen (F)">
+                    {isFullscreen ? <Minimize2 /> : <Maximize2 />}{isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setPureCinema(true);
-                    }}
-                    className="p-1.5 sm:p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-white/75 hover:text-white cursor-pointer"
-                    title="Pure Zero-UI Cinema Mode (H)"
-                  >
-                    <EyeOff className="w-4 h-4" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={openCompanion}
-                    className="hidden sm:flex p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-white/75 hover:text-white cursor-pointer"
-                    title="Dual-Monitor Companion Screen (C)"
-                  >
-                    <MonitorSmartphone className="w-4 h-4" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={toggleFullscreen}
-                    className="p-1.5 sm:p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-white/75 hover:text-white cursor-pointer"
-                    title="Fullscreen (F)"
-                  >
-                    {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-                  </button>
-                </div>
+                </StageDisclosure>
               </div>
             </div>
-          </div>
+            {!activeSong.source.startsWith('live_') && <StageSeekBar duration={duration} disabled={playbackStatus !== 'ready'}
+              fillRef={seekFillRef} rangeRef={seekInputRef} timeRef={timeLabelRef}
+              onSeek={handleJumpToTime} format={fmtTime} />}
+          </footer>
         </>
       )}
 

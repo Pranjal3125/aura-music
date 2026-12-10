@@ -11,6 +11,8 @@ import { LumnEdgeCanvas } from '../src/components/LumnEdgeCanvas.tsx';
 import { pickCardVariant } from '../src/components/AppleUiLyricsStage.tsx';
 import { VIBE_PRESETS } from '../src/data/presets.ts';
 import { presetToBlueprint } from '../src/engine/vibeBrain.ts';
+import { connectorAt, getSpotlightCue, getStageCues, isContinuousCue } from '../src/engine/wordSpotlight.ts';
+import { computeLyricCursor } from '../src/services/lyricSync.ts';
 import type { LyricLine, LyricStyleId, SongItem } from '../src/types.ts';
 
 const sampleSong: SongItem = {
@@ -107,7 +109,7 @@ const sampleLyrics: LyricLine[] = [
       { text: 'dark', start: 43, end: 44 },
     ],
   },
-];
+].map((line): LyricLine => ({ ...line, wordTiming: 'explicit' }));
 
 const pulseRef = {
   current: {
@@ -234,9 +236,39 @@ test('LyricsStage renders Apple UI intro preview and all 4 Apple UI card archety
   assert.ok(!macHtml.includes('scaleX('), 'macOS Pill progress bar transform must be owned by rAF ref, not React style prop');
 });
 
-test('LyricsStage renders all 12 lyric visual worlds and manual search fallback when unmatched', () => {
-  const styles: LyricStyleId[] = [
+test('Scattered Words uses supplied timestamps, disconnects after a seek, and reproduces positions', () => {
+  const wordLyrics: LyricLine[] = [{ ...sampleLyrics[0], wordTiming: 'explicit' }];
+  const a = getSpotlightCue(wordLyrics, 'aura-track', 0, 0)!;
+  const b = getSpotlightCue(wordLyrics, 'aura-track', 0, 1)!;
+  assert.equal(a.text, 'Feeling');
+  assert.equal(a.unit, 'word');
+  assert.equal(b.start, 10.6);
+  assert.ok(Math.hypot(a.x - b.x, a.y - b.y) > 0.1);
+  assert.deepEqual(b, getSpotlightCue([...wordLyrics], 'aura-track', 0, 1));
+  assert.equal(getSpotlightCue(wordLyrics, 'aura-track', -1, -1), undefined);
+  assert.ok(isContinuousCue(a, b, 0.1, 0.1));
+  assert.ok(!isContinuousCue(a, b, 2, 0.05));
+  assert.ok(!isContinuousCue(b, a, -0.6, 0.05));
+  assert.ok(connectorAt(60, 900));
+  assert.equal(connectorAt(280, 900), undefined);
+  assert.equal(connectorAt(70, 140), undefined);
+  const estimated: LyricLine[] = [{ ...sampleLyrics[0], wordTiming: 'estimated' }];
+  const wholeLine = getSpotlightCue(estimated, 'aura-track', 0, 1)!;
+  assert.equal(wholeLine.unit, 'line');
+  assert.equal(wholeLine.text, estimated[0].text);
+  assert.equal(getSpotlightCue(estimated, 'aura-track', 0, 3), wholeLine);
+  const originalScore = getStageCues([], 'demo', 'star_map');
+  assert.equal(originalScore.flatMap(line => line.words).length, 32);
+  assert.ok(originalScore.every(line => line.wordTiming === 'explicit'));
+  assert.deepEqual(getStageCues([], 'local', 'star_map'), []);
+  assert.deepEqual(getStageCues([], 'demo', 'sculpture'), []);
+  assert.equal(VIBE_PRESETS.find(preset => preset.id === 'starboy-noir')?.lyricStyle, 'star_map');
+});
+
+const styles: LyricStyleId[] = [
     'apple_ui',
+    'sculpture',
+    'star_map',
     'constellation',
     'fisheye',
     'branches',
@@ -248,8 +280,47 @@ test('LyricsStage renders all 12 lyric visual worlds and manual search fallback 
     'liquid',
     'editorial',
     'codestyle',
-  ];
+];
 
+test('every world keeps line-only lyrics whole at the source time and honors enhanced-word silences', () => {
+  // Older clients may supply estimated subdivisions, or timestamps without provenance.
+  const ordinary: LyricLine[] = [{ ...sampleLyrics[0], wordTiming: 'estimated' }];
+  const unmarked = [{ ...sampleLyrics[0], wordTiming: undefined }];
+  assert.equal(getStageCues(unmarked, 'local', 'sculpture')[0].words.length, 1);
+  const expected = { start: ordinary[0].start, end: ordinary[0].end, text: ordinary[0].text };
+  const staged = getStageCues(ordinary, 'local', 'star_map');
+  assert.deepEqual(staged[0].words, [expected]);
+  assert.equal(getStageCues(ordinary, 'demo', 'star_map'), staged, 'imported lyrics override demo cues');
+  const gap: LyricLine[] = [{ ...sampleLyrics[0], words: sampleLyrics[0].words.map(word => ({
+    ...word, start: word.start + 0.25,
+  })) }];
+  for (const style of styles) {
+    const rows = getStageCues(ordinary, 'local', style);
+    assert.equal(rows, staged, 'changing worlds keeps the same lyric timeline');
+    assert.equal(computeLyricCursor(rows, 9.9, 0).activeLineIdx, -1);
+    assert.equal(computeLyricCursor(rows, 12.5, 0).activeWordIdx, 0);
+    assert.equal(computeLyricCursor(rows, 14, 0).activeLineIdx, -1);
+    const preset = { ...presetToBlueprint(VIBE_PRESETS[0]), lyricStyle: style };
+    const common = { song: sampleSong, blueprint: preset, lyricsLoading: false,
+      visualIcons: false, isPlaying: true, audioPulseRef: pulseRef };
+    const lineMarkup = renderToStaticMarkup(<LyricsStage {...common} lyrics={ordinary}
+      {...computeLyricCursor(rows, 12.5, 0)} />);
+    assert.ok(lineMarkup.includes(ordinary[0].text), style);
+    assert.ok(!lineMarkup.includes('>Feeling</span>'), style + ' must not highlight a guessed syllable');
+    const enhanced = getStageCues(gap, 'local', style);
+    const gapCursor = computeLyricCursor(enhanced, 10.1, 0);
+    assert.equal(gapCursor.activeWordIdx, -1);
+    assert.equal(computeLyricCursor(enhanced, 10.3, 0).activeWordIdx, 0);
+    assert.equal(computeLyricCursor(enhanced, 10.7, 0).activeWordIdx, -1);
+    assert.equal(getSpotlightCue(enhanced, sampleSong.id, 0, gapCursor.activeWordIdx), undefined);
+    const gapMarkup = renderToStaticMarkup(<LyricsStage {...common} lyrics={gap} {...gapCursor} />);
+    if (style === 'kinetic') assert.ok(!gapMarkup.includes('kinetic-hero'));
+    if (style === 'fisheye') assert.ok(!gapMarkup.includes('animate-fisheye-in'));
+    if (style === 'apple_ui') assert.ok(!gapMarkup.includes('animate-word-snap'));
+  }
+});
+
+test('LyricsStage renders every visual world and manual search fallback when unmatched', () => {
   for (const lyricStyle of styles) {
     const bp = { ...presetToBlueprint(VIBE_PRESETS[0]), lyricStyle };
     const html = renderToStaticMarkup(
@@ -269,6 +340,7 @@ test('LyricsStage renders all 12 lyric visual worlds and manual search fallback 
       />
     );
     assert.ok(html.length > 100, `Expected non-empty render for style ${lyricStyle}`);
+    if (lyricStyle === 'star_map') assert.ok(html.includes('data-aura-star-map="true"'));
   }
 
   const noLyricsHtml = renderToStaticMarkup(
@@ -417,7 +489,7 @@ test('StudioPopover, LyricsTimelineDrawer, and CompanionScreen render cleanly', 
       onRemoveFromQueue={() => {}}
     />
   );
-  assert.ok(drawerHtml.includes('SYNCED LRC'));
+  assert.ok(drawerHtml.includes('TIMED WORDS'));
   assert.ok(drawerHtml.includes('Matched: No Lie · Sean Paul'));
 
   const previewSong: SongItem = {
@@ -431,7 +503,7 @@ test('StudioPopover, LyricsTimelineDrawer, and CompanionScreen render cleanly', 
       open={true}
       onClose={() => {}}
       song={previewSong}
-      lyrics={sampleLyrics}
+      lyrics={sampleLyrics.map(line => ({ ...line, wordTiming: 'estimated' }))}
       lyricsLoading={false}
       lyricMatchSource="lrclib_synced"
       matchedTrackInfo="No Lie · Sean Paul"
@@ -455,7 +527,8 @@ test('StudioPopover, LyricsTimelineDrawer, and CompanionScreen render cleanly', 
     />
   );
   assert.ok(previewDrawerHtml.includes('-5s') && previewDrawerHtml.includes('+5s'));
-  assert.ok(previewDrawerHtml.includes('LOCKED'));
+  assert.ok(previewDrawerHtml.includes('TIMED LINES'));
+  assert.ok(!previewDrawerHtml.includes('30s iTunes previews'));
   assert.ok(previewDrawerHtml.includes('Replay'));
   assert.ok(previewDrawerHtml.includes('Type words you hear'));
 

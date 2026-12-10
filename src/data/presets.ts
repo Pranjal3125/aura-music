@@ -15,12 +15,12 @@ export const VIBE_PRESETS: VibePreset[] = [
   {
     id: 'starboy-noir',
     name: 'Starboy Noir',
-    tag: 'CRIMSON COSMOS',
-    description: 'Pitch OLED black, crimson Lumn edge glow & celestial star-map',
+    tag: 'SCATTERED WORDS',
+    description: 'Gold lyrics light up across a dark stage, linked by a fleeting crimson trace.',
     palette: { primary: '#ff1e42', secondary: '#ff8a00', accent: '#fff4de' },
-    lyricStyle: 'constellation',
+    lyricStyle: 'star_map',
     edgeStyle: 'lumn_vivid',
-    particles: 'cosmos',
+    particles: 'none',
     showSpectrum: false,
   },
   {

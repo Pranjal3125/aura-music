@@ -6,6 +6,9 @@ import { AppleUiLyricsStage } from './AppleUiLyricsStage';
 import { FisheyeLyricsStage } from './FisheyeLyricsStage';
 import { ShapePicker, SignalSculpture, type SculptureForm } from './SignalSculpture';
 import { getWordVisualIcon, type LyricPhase } from '../services/lyricSync';
+import { getSpotlightCue, getStageCues } from '../engine/wordSpotlight';
+import { StarMapCanvas } from './StarMapCanvas';
+import { startCanvasFrames } from '../engine/canvasFrames';
 
 interface LyricsStageProps {
   sculptureForm?: SculptureForm;
@@ -46,10 +49,10 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
   onFormChange,
   controlsVisible = true,
   song,
-  lyrics,
+  lyrics: sourceLyrics,
   lyricsLoading,
   activeLineIdx,
-  activeWordIdx,
+  activeWordIdx: wordIndex,
   upcomingLineIdx,
   secondsUntilNext,
   phase,
@@ -63,21 +66,22 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
   const domPulseRef = useRef<HTMLDivElement | null>(null);
   const { primary, secondary, accent } = blueprint.palette;
   const style = blueprint.lyricStyle;
+  const lyrics = getStageCues(sourceLyrics, song.source, style);
+  const activeWordIdx = wordIndex >= 0 && lyrics[activeLineIdx]?.wordTiming === 'estimated' ? 0 : wordIndex;
 
   const isDomReactiveWorld =
     style === 'kinetic' || style === 'liquid' || style === 'editorial' || style === 'codestyle';
+  const hasActiveDomLine = isDomReactiveWorld && Boolean(lyrics[activeLineIdx]);
 
   useEffect(() => {
-    if (!isDomReactiveWorld) return;
-    let rafId = 0;
+    const target = domPulseRef.current;
+    if (!target || !hasActiveDomLine || !isPlaying) return;
+    let visible = true;
     let lastSc = -1;
     let lastTy = -999;
-    let lastTickMs = 0;
-    const tick = (now: number) => {
-      rafId = requestAnimationFrame(tick);
-      if (document.hidden || !domPulseRef.current) return;
-      if (now - lastTickMs < 16) return;
-      lastTickMs = now;
+    const fps = window.matchMedia('(pointer: coarse)').matches ? 30 : 60;
+    const frames = startCanvasFrames((_now, _delta, moving) => {
+      if (!moving) { target.style.removeProperty('transform'); lastSc = -1; return; }
       const p = audioPulseRef.current;
       const voc = p.vocal ?? p.mid;
       const sc = Math.round((1 + p.beat * 0.02 + voc * 0.008) * 160) / 160;
@@ -85,12 +89,20 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
       if (sc !== lastSc || ty !== lastTy) {
         lastSc = sc;
         lastTy = ty;
-        domPulseRef.current.style.transform = `translate3d(0, ${ty.toFixed(2)}px, 0) scale(${sc.toFixed(4)})`;
+        target.style.transform = `translate3d(0, ${ty.toFixed(2)}px, 0) scale(${sc.toFixed(4)})`;
       }
+    }, fps, () => visible);
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      frames.refresh();
+    });
+    observer.observe(target);
+    return () => {
+      observer.disconnect();
+      frames.stop();
+      target.style.removeProperty('transform');
     };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [isDomReactiveWorld, audioPulseRef]);
+  }, [style, hasActiveDomLine, isPlaying, audioPulseRef]);
 
   const hasLyrics = lyrics.length > 0;
   const currentLine = hasLyrics && activeLineIdx >= 0 ? lyrics[activeLineIdx] : null;
@@ -112,6 +124,18 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
   const isCanvasWorld = CANVAS_WORLDS.includes(style);
   const isLiveStream = song.source === 'live_tab' || song.source === 'live_mic';
   const showLiveOnlyCard = isLiveStream && !hasLyrics;
+
+  if (style === 'star_map' && hasLyrics) {
+    const cue = phase === 'active' ? getSpotlightCue(lyrics, song.id, activeLineIdx, activeWordIdx) : undefined;
+    return <><StarMapCanvas cue={cue} songId={song.id} title={song.title} artist={song.artist}
+      caption={currentLine?.text || upcomingLine?.text || song.title} playing={isPlaying}
+      readTime={() => {
+        if (!cue) return -1;
+        const pulse = audioPulseRef.current;
+        const progress = cue.unit === 'line' ? pulse.lineProgress : pulse.wordProgress;
+        return cue.start + Math.min(1, Math.max(0, progress)) * (cue.end - cue.start);
+      }} />{!sourceLyrics.length && <span className="stage-demo-cues">Demo cues</span>}</>;
+  }
 
   if (style === 'sculpture') {
     const line = currentLine || upcomingLine;
@@ -160,22 +184,23 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
   }
 
   const lineProgPct =
-    currentLine && currentLine.words.length > 0
-      ? Math.min(100, Math.max(4, ((Math.max(0, activeWordIdx) + 1) / currentLine.words.length) * 100))
-      : 100;
+    currentLine && currentLine.words.length && activeWordIdx >= 0
+      ? ((activeWordIdx + 1) / currentLine.words.length) * 100
+      : 0;
 
   const showCanvasBg = isCanvasWorld && !showLiveOnlyCard;
 
   return (
-    <div
+    <div data-line-cue={currentLine?.wordTiming === 'estimated' || undefined}
       className={`relative z-10 w-full h-full flex flex-col items-center justify-center select-none ${
         !hasLyrics ? 'px-6 text-center' : 'px-6 sm:px-12 pt-14 pb-28'
       }`}
     >
-      {/* 120FPS CANVAS WORLDS STAY CONTINUOUSLY MOUNTED ACROSS LOADING, ROLLOVERS, INTROS & OUTROS */}
+      {/* Keep the visual canvas mounted between lyric states. */}
       {showCanvasBg && (
         <CosmosLyricsCanvas
           mode={style as CanvasLyricMode}
+          isPlaying={isPlaying}
           lyrics={lyrics}
           activeLineIdx={activeLineIdx}
           activeWordIdx={activeWordIdx}
@@ -185,103 +210,34 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
         />
       )}
 
-      {/* Live Audio Capture (without lyrics) OR No Lyrics Available Yet -> Transition Card or Luxury Artwork */}
-      {!hasLyrics &&
-        (showCanvasBg && lyricsLoading ? (
-          <div className="relative z-10 oled-surface rounded-3xl px-6 py-5 flex items-center gap-4 border border-white/15 max-w-md w-full animate-panel-in">
-            <div
-              className="w-16 h-16 rounded-2xl overflow-hidden bg-zinc-900 shrink-0 border border-white/15"
-              style={{ boxShadow: `0 0 24px ${primary}44` }}
-            >
-              {song.artworkUrl ? (
-                <img src={song.artworkUrl} alt={song.title} className="w-full h-full object-cover" />
-              ) : (
-                <Disc3 className="w-8 h-8 m-4 text-white/30 animate-vinyl-spin" />
-              )}
-            </div>
-            <div className="flex-1 min-w-0 text-left">
-              <div className="text-[10px] font-mono-code uppercase tracking-widest text-white/45 flex items-center gap-1.5">
-                <Sparkles className="w-3 h-3 animate-pulse" style={{ color: primary }} />
-                <span>Syncing lyrics...</span>
-              </div>
-              <div className="font-display text-lg font-bold text-white truncate mt-0.5">{song.title}</div>
-              <div className="text-xs text-white/50 truncate">{song.artist}</div>
-            </div>
+      {!hasLyrics && (
+        <section className="stage-empty-lyrics" aria-label="Lyrics status">
+          <div className="stage-empty-art">
+            {song.artworkUrl || showCanvasBg ? (
+              <>
+                <Disc3 size={30} aria-hidden="true" />
+                {song.artworkUrl && <img key={song.artworkUrl} src={song.artworkUrl} alt="" decoding="async"
+                  onError={event => { event.currentTarget.hidden = true; }} />}
+              </>
+            ) : <SignalSculpture form={sculptureForm} palette={blueprint.palette} pulseRef={audioPulseRef} playing={isPlaying} />}
           </div>
-        ) : (
-          <div className="relative z-10 flex flex-col items-center">
-            <div className="relative mb-8 flex items-center justify-center">
-              <div
-                className="absolute w-[420px] h-[420px] rounded-full opacity-55 pointer-events-none"
-                style={{
-                  background: `radial-gradient(circle, ${primary}66 0%, ${primary}22 36%, transparent 72%)`,
-                }}
-              />
-              <div
-                className="absolute w-72 h-72 rounded-full border pointer-events-none animate-aura-vinyl-pulse"
-                style={{
-                  borderColor: `${primary}55`,
-                  boxShadow: `0 0 42px ${primary}33, inset 0 0 28px ${secondary}22`,
-                  animationPlayState: isPlaying ? 'running' : 'paused',
-                }}
-              />
-              <div
-                className="absolute right-[-38px] w-52 h-52 sm:w-60 sm:h-60 rounded-full bg-[#09090d] border border-white/10 shadow-2xl flex items-center justify-center animate-vinyl-spin"
-                style={{
-                  animationPlayState: isPlaying ? 'running' : 'paused',
-                  backgroundImage:
-                    'repeating-radial-gradient(circle, #0b0b10 0px, #0b0b10 3px, #16161f 4px, #0b0b10 5px)',
-                }}
-              >
-                <div className="w-14 h-14 rounded-full flex items-center justify-center" style={{ backgroundColor: primary }}>
-                  <div className="w-3 h-3 rounded-full bg-black" />
-                </div>
-              </div>
-
-              <div
-                className="relative w-56 h-56 sm:w-64 sm:h-64 rounded-2xl overflow-hidden border border-white/15 transition-transform duration-300 ease-apple"
-                style={{
-                  boxShadow: `0 28px 80px rgba(0,0,0,0.95), 0 0 48px ${primary}55`,
-                  transform: isPlaying ? 'scale(1)' : 'scale(0.96)',
-                }}
-              >
-                {song.artworkUrl ? (
-                  <img src={song.artworkUrl} alt={song.title} className="w-full h-full object-cover" />
-                ) : (
-                  <div className="relative h-full bg-[#101510]">
-                    <SignalSculpture form={sculptureForm} palette={blueprint.palette} pulseRef={audioPulseRef} playing={isPlaying} />
-                    {isLiveStream && <span className="live-source"><Radio size={12} />Live input</span>}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <h1 className="font-display text-2xl sm:text-4xl font-bold tracking-tight text-white max-w-xl">
-              {song.title}
-            </h1>
-            <p className="text-sm sm:text-base text-white/55 font-grotesk mt-1.5">{song.artist}</p>
-
-            <div className="mt-5 flex flex-col items-center gap-3">
-              <div className="text-[11px] font-mono-code tracking-widest uppercase text-white/45">
-                {lyricsLoading
-                  ? 'Syncing celestial lyrics...'
-                  : isLiveStream
-                    ? 'Live Audio Edge Aura · Reacting in real time'
-                    : song.source === 'demo' ? 'Original instrumental' : 'No synced lyrics matched automatically'}
-              </div>
-              {!lyricsLoading && song.source !== 'demo' && onOpenLyricsSearch && (
-                <button
-                  type="button"
-                  onClick={onOpenLyricsSearch}
-                  className="oled-pill px-3.5 py-1.5 rounded-full text-xs text-white/85 hover:text-white flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Search className="w-3.5 h-3.5" style={{ color: primary }} />
-                  <span>{isLiveStream ? 'Sync Lyrics to Live Audio' : 'Find / Sync Lyrics Manually'}</span>
-                </button>
-              )}
-            </div>
+          <div className="stage-empty-copy">
+            <p className="stage-empty-status" role="status">
+              {isLiveStream && <Radio size={13} aria-hidden="true" />}
+              {lyricsLoading ? 'Syncing lyrics...' : isLiveStream ? 'Live input' :
+                song.source === 'demo' ? 'Original instrumental' : 'Synced lyrics unavailable'}
+            </p>
+            <h2 dir="auto">{song.title}</h2>
+            <p className="stage-empty-artist" dir="auto">{song.artist}</p>
+            {!lyricsLoading && song.source !== 'demo' && onOpenLyricsSearch && (
+              <button type="button" onClick={onOpenLyricsSearch}>
+                <Search size={14} aria-hidden="true" />
+                {isLiveStream ? 'Sync Lyrics to Live Audio' : 'Find / Sync Lyrics Manually'}
+              </button>
+            )}
           </div>
-        ))}
+        </section>
+      )}
 
       {/* OUTRO HOLD FOR NON-APPLE-UI, NON-CANVAS MODES */}
       {hasLyrics && !currentLine && !upcomingLine && !isCanvasWorld && (
@@ -361,6 +317,7 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
           activeWordIdx={activeWordIdx}
           blueprint={blueprint}
           visualIcons={visualIcons}
+          isPlaying={isPlaying}
           audioPulseRef={audioPulseRef}
         />
       )}
@@ -373,12 +330,12 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
           </div>
 
           {(() => {
-            const safeIdx = Math.max(0, activeWordIdx);
-            const word = currentLine.words[safeIdx]?.text || currentLine.text;
+            const word = currentLine.words[activeWordIdx]?.text;
+            if (!word) return null;
             const icon = visualIcons ? getWordVisualIcon(word) : null;
-            const impactKey = `${activeLineIdx}-${safeIdx}`;
+            const impactKey = `${activeLineIdx}-${activeWordIdx}`;
             return (
-              <div className="relative flex items-center justify-center py-4">
+              <div className="kinetic-hero relative flex items-center justify-center py-4">
                 <span
                   aria-hidden
                   className="absolute font-display text-6xl sm:text-8xl md:text-9xl font-black uppercase tracking-tighter opacity-[0.045] scale-125 pointer-events-none select-none"

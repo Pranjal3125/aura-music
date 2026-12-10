@@ -9,7 +9,9 @@ import {
   estimateTrackBpm,
   extractArtistList,
   fetchInfiniteRadioSongs,
+  fetchItunesSongs,
   fetchSyncedLyricsDetailed,
+  fullTrackSources,
   getKnownPreviewOffset,
   getKnownYoutubeFullTrack,
   launchRadioStation,
@@ -96,8 +98,11 @@ test('parseLrc filters empty notes, bilingual duplicates, multi-timestamps, inli
   const lines = parseLrc(raw, 200);
   assert.equal(lines.length, 3);
   assert.equal(lines[0].text, 'Feeling my way through the darkness');
-  assert.equal(lines[0].words.length, 6);
-  assert.ok(lines[0].words[0].start < lines[0].words[5].end);
+  assert.equal(lines[0].wordTiming, 'explicit');
+  assert.deepEqual(lines[0].words.map(word => [word.text, word.start]), [
+    ['Feeling', 12.55], ['my way through the darkness', 12.8],
+  ]);
+  assert.equal(lines[1].wordTiming, 'estimated');
   assert.equal(lines[1].text, 'Guided by a beating heart');
   assert.equal(lines[1].start, 17);
   assert.equal(lines[2].text, 'Guided by a beating heart');
@@ -202,7 +207,7 @@ test('computeLyricCursor handles intro, smooth breath-gap holding, interludes, a
   assert.equal(intro.upcomingLineIdx, 0);
   assert.ok(intro.secondsUntilNext > 9);
 
-  // Active word 1 at t = 16.8 (+0.14s = 16.94)
+  // Active word 1 at t = 16.8.
   const active = computeLyricCursor(lines, 16.8, 0);
   assert.equal(active.phase, 'active');
   assert.equal(active.activeLineIdx, 0);
@@ -1003,7 +1008,7 @@ test('parseLrc handles [offset:ms], credit stripping, rapid non-overlapping line
   // [offset:-500] shifts timestamps +0.5s -> 10.50 and 10.95
   assert.ok(Math.abs(lines[0].start - 10.5) < 0.01);
   assert.ok(Math.abs(lines[1].start - 10.95) < 0.01);
-  assert.ok(lines[0].end < lines[1].start, `Rapid lines must not overlap: ${lines[0].end} vs ${lines[1].start}`);
+  assert.equal(lines[0].end, lines[1].start);
 
   // Short 2-word hook ("No lie") with wide 4s gap should sweep briskly (~0.94s), not drag to 2s+
   const hook = buildTimedLine(50, 54, 'No lie');
@@ -1073,7 +1078,7 @@ test('computeLyricCursor returns continuous lineProgress/wordProgress and guards
   assert.equal(nanCursor.phase, 'intro');
   assert.equal(nanCursor.lineProgress, 0);
 
-  const midCursor = computeLyricCursor(lines, 12.86, 0); // +0.14 => 13.0 -> 75% of line, 50% of word 1
+  const midCursor = computeLyricCursor(lines, 13, 0);
   assert.equal(midCursor.phase, 'active');
   assert.equal(midCursor.activeWordIdx, 1);
   assert.ok(midCursor.lineProgress >= 0.7 && midCursor.lineProgress <= 0.8);
@@ -1273,7 +1278,9 @@ test('getKnownYoutubeFullTrack, upgradeToFullYoutubeTrack, and LightAudioEngine 
   }
 
   let ytStateCb: ((ev: { data: number; target: unknown }) => void) | undefined;
+  let ytErrorCb: ((ev: { data: number }) => void) | undefined;
   let mockYtTime = 0;
+  let mockYtDuration = 0;
   let mockYtVol = 100;
   let mockYtMuted = false;
   let mockYtDestroyed = false;
@@ -1285,10 +1292,12 @@ test('getKnownYoutubeFullTrack, upgradeToFullYoutubeTrack, and LightAudioEngine 
         events?: {
           onReady?: (ev: { target: MockYtPlayer }) => void;
           onStateChange?: (ev: { data: number; target: MockYtPlayer }) => void;
+          onError?: (ev: { data: number }) => void;
         };
       }
     ) {
       ytStateCb = opts.events?.onStateChange;
+      ytErrorCb = opts.events?.onError;
       queueMicrotask(() => {
         opts.events?.onReady?.({ target: this });
         opts.events?.onStateChange?.({ data: 1, target: this });
@@ -1321,7 +1330,7 @@ test('getKnownYoutubeFullTrack, upgradeToFullYoutubeTrack, and LightAudioEngine 
       return mockYtTime;
     }
     getDuration() {
-      return 222;
+      return mockYtDuration;
     }
     getPlayerState() {
       return 1;
@@ -1342,6 +1351,7 @@ test('getKnownYoutubeFullTrack, upgradeToFullYoutubeTrack, and LightAudioEngine 
     YT: { Player: MockYtPlayer },
   };
   (globalThis as Record<string, unknown>).document = {
+    getElementById: (name: string) => name === 'aura-video-source' ? { appendChild() {} } : null,
     createElement: () => ({
       style: {},
       setAttribute() {},
@@ -1358,7 +1368,12 @@ test('getKnownYoutubeFullTrack, upgradeToFullYoutubeTrack, and LightAudioEngine 
     engine.onEnded = () => {
       endedFired = true;
     };
-    await engine.loadAndPlay('youtube://jOF8gqpoPgs');
+    const starting = engine.loadAndPlay('youtube://jOF8gqpoPgs', 221);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(engine.isPlaying(), false, 'The first PLAYING event can precede iframe metadata');
+    assert.equal(mockYtMuted, true, 'Unverified iframe audio must stay muted');
+    mockYtDuration = 222;
+    await starting;
     assert.equal(engine.isPlaying(), true);
     assert.equal(engine.getDuration(), 222);
     assert.equal(mockYtVol, 40);
@@ -1380,12 +1395,192 @@ test('getKnownYoutubeFullTrack, upgradeToFullYoutubeTrack, and LightAudioEngine 
     assert.equal(endedFired, true);
     assert.equal(engine.isPlaying(), false);
 
+    let failedUrl = '';
+    engine.onStreamError = url => { failedUrl = url; };
+    ytErrorCb?.({ data: 101 });
+    assert.equal(failedUrl, 'youtube://jOF8gqpoPgs');
+    mockYtDuration = 30;
+    await assert.rejects(engine.loadAndPlay('youtube://jOF8gqpoPgs', 221), /embed playback error/);
+    assert.equal(engine.isPlaying(), false);
     engine.dispose();
     assert.equal(mockYtDestroyed, true);
   } finally {
     (globalThis as Record<string, unknown>).Audio = prevAudio;
     (globalThis as Record<string, unknown>).window = prevWin;
     (globalThis as Record<string, unknown>).document = prevDoc;
+  }
+});
+
+test('catalog results exclude preview media and fail over only to a matching full recording', async () => {
+  const original = globalThis.fetch;
+  resetSaavnClientStateForTests();
+  globalThis.fetch = async input => {
+    const url = String(input);
+    if (url.includes('itunes.apple.com')) return Response.json({ results: [
+      { trackId: 1440870375, trackName: 'Starboy', artistName: 'The Weeknd', trackTimeMillis: 230000, previewUrl: 'https://example.com/clip.m4a' },
+      { trackId: 123, trackName: 'Catalog only', artistName: 'Someone', trackTimeMillis: 200000 },
+    ] });
+    if (url.includes('api.audius.co')) return Response.json({ data: [
+      { id: 'wrong-title', title: 'Starboy Tonight', user: { name: 'The Weeknd' }, duration: 230 },
+      { id: 'wrong-artist', title: 'Starboy', user: { name: 'Someone Else' }, duration: 230 },
+      { id: 'wrong-version', title: 'Starboy (Live)', user: { name: 'The Weeknd' }, duration: 230 },
+      { id: 'wrong-length', title: 'Starboy', user: { name: 'The Weeknd' }, duration: 200 },
+      { id: 'studio', title: 'Starboy', user: { name: 'The Weeknd' }, duration: 230 },
+    ] });
+    return new Response(null, { status: 404 });
+  };
+  try {
+    const catalog = await fetchItunesSongs('Starboy');
+    assert.equal(catalog.length, 2);
+    assert.equal(catalog[0].audioUrl, '');
+    assert.equal(catalog[0].duration, 230);
+    const candidates: SongItem[] = [];
+    for await (const track of fullTrackSources(catalog[0])) candidates.push(track);
+    assert.deepEqual(candidates.map(track => track.source), ['youtube', 'audius']);
+    assert.ok(candidates[1].audioUrl.includes('/studio/stream'));
+    assert.ok(candidates.every(track => track.isFullTrack && track.id === catalog[0].id));
+    assert.equal((await fullTrackSources(catalog[1]).next()).done, true);
+  } finally {
+    globalThis.fetch = original;
+    resetSaavnClientStateForTests();
+  }
+});
+
+test('plain lyrics stay readable while a mismatched-duration LRC is excluded from karaoke', async () => {
+  const original = globalThis.fetch;
+  const plain = 'The first unclocked line\nThe second unclocked line';
+  globalThis.fetch = async input => String(input).includes('/api/search')
+    ? Response.json([
+        { id: 1, trackName: 'Test title', artistName: 'Test artist', duration: 144, syncedLyrics: '[00:04] Words for a different recording\n[00:14] Go' },
+        { id: 2, trackName: 'Test title', artistName: 'Test artist', duration: 188, plainLyrics: plain },
+      ])
+    : new Response(null, { status: 404 });
+  try {
+    const result = await fetchSyncedLyricsDetailed({ id: 'test-plain-188', title: 'Test title', artist: 'Test artist',
+      duration: 188, fullDuration: 188, isFullTrack: true, audioUrl: 'blob:local', artworkUrl: '', album: '', source: 'local' });
+    assert.equal(result.matchSource, 'lrclib_plain');
+    assert.equal(result.plainText, plain);
+    assert.deepEqual(result.lines, []);
+  } finally { globalThis.fetch = original; }
+});
+
+test('enhanced LRC preserves cue boundaries including late starts, phrase tags, and silence', () => {
+  const lines = parseLrc('[00:01.00]<00:01.40>New<00:01.90>whole phrase<00:03.00>\n[00:05.00]Line-only cue', 12);
+  assert.deepEqual(lines[0].words, [
+    { text: 'New', start: 1.4, end: 1.9 }, { text: 'whole phrase', start: 1.9, end: 3 },
+  ]);
+  assert.equal(computeLyricCursor(lines, 1.39, 0).activeWordIdx, -1);
+  assert.equal(computeLyricCursor(lines, 1.4, 0).activeWordIdx, 0);
+  assert.equal(computeLyricCursor(lines, 1.9, 0).activeWordIdx, 1);
+  assert.equal(computeLyricCursor(lines, 3.01, 0).activeWordIdx, -1);
+  assert.equal(lines[1].wordTiming, 'estimated');
+  const held = parseLrc('[00:01.00]A long held line\n[00:20.00]\n[00:27.00]Final phrase', 60);
+  assert.deepEqual(held[0].words, [{ text: 'A long held line', start: 1, end: 20 }]);
+  assert.equal(computeLyricCursor(held, 19.99, 0).activeLineIdx, 0);
+  assert.equal(computeLyricCursor(held, 20, 0).phase, 'interlude');
+  assert.equal(computeLyricCursor(held, 26.99, 0).phase, 'interlude');
+  assert.equal(computeLyricCursor(held, 59.99, 0).activeLineIdx, 1);
+  assert.equal(computeLyricCursor(held, 60, 0).phase, 'outro');
+  assert.deepEqual(parseLrc('[00:70.50] invalid seconds', 100), []);
+});
+
+test('remote audio checks real media duration before playing and cancels stale metadata on a switch', async () => {
+  const original = globalThis.Audio;
+  const played: string[] = [];
+  class MetadataAudio extends EventTarget {
+    private source = '';
+    duration = NaN;
+    currentTime = 0;
+    paused = true;
+    ended = false;
+    readyState = 0;
+    error: unknown = null;
+    set src(value: string) {
+      this.source = value;
+      this.readyState = 0;
+      if (!value || value.includes('pending')) return;
+      queueMicrotask(() => {
+        if (this.source !== value) return;
+        this.duration = value.includes('truncated') ? 30 : 190;
+        this.readyState = 1;
+        this.dispatchEvent(new Event('loadedmetadata'));
+      });
+    }
+    get src() { return this.source; }
+    removeAttribute() { this.source = ''; this.readyState = 0; this.duration = NaN; }
+    pause() { this.paused = true; }
+    async play() { this.paused = false; played.push(this.src); }
+  }
+  (globalThis as Record<string, unknown>).Audio = MetadataAudio;
+  const engine = new LightAudioEngine();
+  try {
+    await assert.rejects(engine.loadAndPlay('https://audio.example/truncated', 190), /duration/);
+    assert.deepEqual(played, []);
+    const pending = engine.loadAndPlay('https://audio.example/pending', 190);
+    await engine.loadAndPlay('https://audio.example/full', 190);
+    await pending;
+    assert.deepEqual(played, ['https://audio.example/full']);
+  } finally { engine.dispose(); (globalThis as Record<string, unknown>).Audio = original; }
+});
+
+test('capture denial preserves playback and a superseded permission grant releases its stream', async () => {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const global = globalThis as Record<string, unknown>;
+  const windowBefore = global.window, audioBefore = global.Audio;
+  class Player extends EventTarget {
+    src = ''; duration = 160; currentTime = 0; paused = true; ended = false;
+    removeAttribute() { this.src = ''; }
+    pause() { this.paused = true; }
+    async play() { this.paused = false; }
+  }
+  class Context {
+    state = 'running'; sampleRate = 44100; destination = {};
+    createAnalyser() { return { frequencyBinCount: 512, connect() {}, disconnect() {} }; }
+    createBiquadFilter() { return { frequency: {}, gain: {}, Q: {}, connect() {} }; }
+    createMediaElementSource() { return { connect() {} }; }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    async close() {}
+  }
+  let grant: (value: unknown) => void = () => {};
+  let deny: (error: Error) => void = () => {};
+  const askForInput = () => new Promise((resolve, reject) => { grant = resolve; deny = reject; });
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
+    mediaDevices: { getDisplayMedia: askForInput, getUserMedia: askForInput },
+  } });
+  global.Audio = Player;
+  global.window = { AudioContext: Context };
+  let stopped = 0;
+  const track = { stop() { stopped++; }, onended: null as (() => void) | null };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track], getVideoTracks: () => [] };
+  const engine = new LightAudioEngine();
+  try {
+    await engine.loadAndPlay('blob:current');
+    engine.seek(83);
+    const denied = engine.startTabCapture();
+    deny(new DOMException('Capture denied', 'NotAllowedError'));
+    await assert.rejects(denied, /denied/);
+    assert.equal(engine.isPlaying(), true);
+    assert.equal(engine.getCurrentTime(), 83);
+    const superseded = engine.startMicCapture();
+    await engine.loadAndPlay('blob:next');
+    grant(stream);
+    await assert.rejects(superseded, /Track changed/);
+    assert.equal(stopped, 1);
+    assert.equal(engine.isPlaying(), true);
+    const accepted = engine.startMicCapture();
+    grant(stream);
+    await accepted;
+    let ended = false;
+    engine.onCaptureEnded = () => { ended = true; };
+    track.onended?.();
+    assert.equal(ended, true);
+    assert.equal(stopped, 2);
+    assert.equal(engine.isPlaying(), false);
+  } finally {
+    engine.dispose();
+    global.Audio = audioBefore; global.window = windowBefore;
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    else Reflect.deleteProperty(globalThis, 'navigator');
   }
 });
 

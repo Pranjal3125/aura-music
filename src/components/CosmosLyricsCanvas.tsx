@@ -10,6 +10,7 @@ export type CanvasLyricMode = Extract<
 
 interface CosmosLyricsCanvasProps {
   mode: CanvasLyricMode;
+  isPlaying: boolean;
   lyrics: LyricLine[];
   activeLineIdx: number;
   activeWordIdx: number;
@@ -212,6 +213,7 @@ function drawFourPointStar(
 
 export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(({
   mode,
+  isPlaying,
   lyrics,
   activeLineIdx,
   activeWordIdx,
@@ -220,35 +222,29 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
   particleMode,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const redrawRef = useRef<() => void>(undefined);
 
   const stateRef = useRef({
     mode,
+    isPlaying,
     lyrics,
     activeLineIdx,
     activeWordIdx,
     palette,
     particleMode,
   });
-  stateRef.current = { mode, lyrics, activeLineIdx, activeWordIdx, palette, particleMode };
+  stateRef.current = { mode, isPlaying, lyrics, activeLineIdx, activeWordIdx, palette, particleMode };
 
   const worldRef = useRef<WorldWordNode[]>([]);
-  const worldIndexRef = useRef<{ byLineWord: Map<number, number>; byLineFirst: Map<number, number> }>({
-    byLineWord: new Map(),
-    byLineFirst: new Map(),
-  });
+  const worldIndexRef = useRef<number[][]>([]);
   const spritesRef = useRef<{ primary: HTMLCanvasElement; accent: HTMLCanvasElement } | null>(null);
 
   useEffect(() => {
     const built = buildConstellationWorld(lyrics);
     worldRef.current = built;
-    const byLineWord = new Map<number, number>();
-    const byLineFirst = new Map<number, number>();
-    for (let i = 0; i < built.length; i++) {
-      const n = built[i];
-      byLineWord.set(n.lineIdx * 1024 + n.wordIdx, i);
-      if (!byLineFirst.has(n.lineIdx)) byLineFirst.set(n.lineIdx, i);
-    }
-    worldIndexRef.current = { byLineWord, byLineFirst };
+    const byLine = lyrics.map((): number[] => []);
+    for (const node of built) byLine[node.lineIdx].push(node.globalIdx);
+    worldIndexRef.current = byLine;
   }, [lyrics]);
 
   useEffect(() => {
@@ -270,13 +266,13 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
     const reflCanvas = document.createElement('canvas');
     const reflCtx = reflCanvas.getContext('2d');
 
-    let w = window.innerWidth;
-    let h = window.innerHeight;
+    let w = canvas.clientWidth;
+    let h = canvas.clientHeight;
     let dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
     const resize = () => {
-      w = window.innerWidth;
-      h = window.innerHeight;
+      w = canvas.clientWidth;
+      h = canvas.clientHeight;
       dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       canvas.width = Math.max(1, Math.floor(w * dpr));
       canvas.height = Math.max(1, Math.floor(h * dpr));
@@ -284,9 +280,11 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
 
       reflCanvas.width = Math.max(1, Math.floor(w));
       reflCanvas.height = 140;
+      redrawRef.current?.();
     };
     resize();
-    window.addEventListener('resize', resize);
+    const resizeObserver = new ResizeObserver(resize);
+    resizeObserver.observe(canvas);
 
     const bgStars: BgStar[] = Array.from({ length: 135 }, (_, i) => ({
       x: seeded(i * 11 + 1) * 2400 - 1200,
@@ -354,6 +352,9 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
     let lastBeatRingMs = 0;
     let prevNow = performance.now();
     let rafId = 0;
+    let visible = true;
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const minFrameMs = window.matchMedia('(pointer: coarse)').matches ? 1000 / 40 - 1 : 1000 / 60 - 1;
 
     const spawnShockwave = (x: number, y: number, maxR: number, warm: boolean, lw = 2) => {
       shockwaves.push({
@@ -369,10 +370,15 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
     };
 
     const render = (now: number) => {
-      rafId = requestAnimationFrame(render);
-      if (document.hidden) {
+      rafId = 0;
+      if (document.hidden || !visible || !w || !h) {
         prevNow = now;
         return;
+      }
+      const animate = stateRef.current.isPlaying && !motion.matches;
+      if (animate) {
+        rafId = requestAnimationFrame(render);
+        if (now - prevNow < minFrameMs) return;
       }
       const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) * 0.001));
       prevNow = now;
@@ -405,17 +411,7 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
 
       ctx.clearRect(0, 0, w, h);
 
-      let activeGlobal = -1;
-      if (st.activeLineIdx >= 0 && world.length > 0) {
-        const targetW = Math.max(0, st.activeWordIdx);
-        const exact = worldIndex.byLineWord.get(st.activeLineIdx * 1024 + targetW);
-        if (exact !== undefined) {
-          activeGlobal = exact;
-        } else {
-          const lineFirst = worldIndex.byLineFirst.get(st.activeLineIdx);
-          if (lineFirst !== undefined) activeGlobal = lineFirst;
-        }
-      }
+      const activeGlobal = worldIndex[st.activeLineIdx]?.[st.activeWordIdx] ?? -1;
 
       if (activeGlobal >= 0 && world[activeGlobal]) {
         const target = world[activeGlobal];
@@ -423,7 +419,7 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
         const lookX = nextNode && nextNode.lineIdx === target.lineIdx ? target.wx * 0.74 + nextNode.wx * 0.26 : target.wx;
         const lookY = nextNode && nextNode.lineIdx === target.lineIdx ? target.wy * 0.74 + nextNode.wy * 0.26 : target.wy;
 
-        if (!camInitialized || Math.hypot(lookX - camX, lookY - camY) > 1600) {
+        if (!animate || !camInitialized || Math.hypot(lookX - camX, lookY - camY) > 1600) {
           camX = lookX;
           camY = lookY;
           camVx = 0;
@@ -440,7 +436,7 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
           camY += camVy * dt;
         }
 
-        if (!smoothGlobalInit || Math.abs(activeGlobal - smoothGlobal) > 4.5) {
+        if (!animate || !smoothGlobalInit || Math.abs(activeGlobal - smoothGlobal) > 4.5) {
           smoothGlobal = activeGlobal;
           smoothGlobalInit = true;
         } else {
@@ -859,7 +855,7 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
             const gCol = 255 + (curA[1] - 255) * g;
             const bCol = 255 + (curA[2] - 255) * g;
             ctx.fillStyle = `rgba(${Math.round(rCol)},${Math.round(gCol)},${Math.round(bCol)},${Math.max(0.06, node.visAlpha).toFixed(3)})`;
-            ctx.fillText(node.text, 0, 0);
+            ctx.fillText(node.text, 0, 0, w * 0.87 / smoothScale);
             ctx.restore();
           }
           ctx.restore();
@@ -943,10 +939,10 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
               ctx.textBaseline = 'middle';
               ctx.font = `${isAct ? 700 : 500} ${isAct ? 28 : 17}px "Space Grotesk", sans-serif`;
               ctx.fillStyle = isAct ? rgba(curA, 1) : isPastW ? rgba(curA, 0.72) : 'rgba(255,255,255,0.26)';
-              ctx.fillText(wd.text, cxScreen + Math.cos(ang) * labelR, cyScreen + Math.sin(ang) * labelR);
+              ctx.fillText(wd.text, cxScreen + Math.cos(ang) * labelR, cyScreen + Math.sin(ang) * labelR, w * 0.82);
             });
 
-            const curWord = words[Math.max(0, st.activeWordIdx)]?.text || '';
+            const curWord = words[st.activeWordIdx]?.text;
             if (curWord) {
               ctx.save();
               ctx.globalCompositeOperation = 'lighter';
@@ -962,7 +958,7 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
               ctx.textBaseline = 'middle';
               ctx.font = `800 ${Math.min(52, Math.max(32, w * 0.04))}px "Syne", sans-serif`;
               ctx.fillStyle = rgba(curA, 1);
-              ctx.fillText(curWord, 0, 0);
+              ctx.fillText(curWord, 0, 0, w * 0.85 / webCenterScale);
               ctx.restore();
             }
             ctx.restore();
@@ -1043,15 +1039,15 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
               // 3D Stereoscopic chromatic split
               const split = 2.5 + pulse.beat * 5.5;
               ctx.fillStyle = rgba(curP, 0.52 * alpha * heroFocus);
-              ctx.fillText(node.text, -split, 1.5);
+              ctx.fillText(node.text, -split, 1.5, w * 0.85);
               ctx.fillStyle = rgba(curS, 0.52 * alpha * heroFocus);
-              ctx.fillText(node.text, split, -1.5);
+              ctx.fillText(node.text, split, -1.5, w * 0.85);
             }
 
             ctx.fillStyle = isHero
               ? rgba(curA, Math.min(1, alpha))
               : rgba(i % 2 === 0 ? curA : curP, alpha * 0.78);
-            ctx.fillText(node.text, 0, 0);
+            ctx.fillText(node.text, 0, 0, w * 0.85);
             ctx.restore();
           }
         } else if (st.mode === 'mirror') {
@@ -1221,7 +1217,7 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
           const line = st.lyrics[st.activeLineIdx];
           const prevL = st.activeLineIdx > 0 ? st.lyrics[st.activeLineIdx - 1] : null;
           const nextL = st.activeLineIdx < st.lyrics.length - 1 ? st.lyrics[st.activeLineIdx + 1] : null;
-          const heroWord = (line?.words[Math.max(0, st.activeWordIdx)]?.text || line?.text || '').toUpperCase();
+          const heroWord = line?.words[st.activeWordIdx]?.text.toUpperCase();
 
           // Cyberpunk Tactical HUD Reticle framing center
           const boxW = Math.min(w * 0.86, 680);
@@ -1370,18 +1366,33 @@ export const CosmosLyricsCanvas: React.FC<CosmosLyricsCanvasProps> = React.memo(
       }
     };
 
-    rafId = requestAnimationFrame(render);
+    const refresh = () => {
+      cancelAnimationFrame(rafId);
+      if (!document.hidden && visible && w && h) rafId = requestAnimationFrame(render);
+    };
+    redrawRef.current = refresh;
+    const observer = new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; refresh(); });
+    observer.observe(canvas);
+    document.addEventListener('visibilitychange', refresh); motion.addEventListener('change', refresh);
+    refresh();
     return () => {
       cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', resize);
+      resizeObserver.disconnect();
+      observer.disconnect();
+      document.removeEventListener('visibilitychange', refresh); motion.removeEventListener('change', refresh);
+      redrawRef.current = undefined;
     };
   }, [audioPulseRef]);
 
+  useEffect(() => { redrawRef.current?.(); }, [isPlaying, lyrics, activeLineIdx, activeWordIdx, mode, particleMode, palette]);
+
   return (
-    <canvas
+    <><canvas
       ref={canvasRef}
       data-aura-stage-canvas="true"
+      aria-hidden="true"
       className="fixed inset-0 w-full h-full pointer-events-none z-[5]"
     />
+    <p className="sr-only" dir="auto" aria-live="polite" aria-atomic="true">{lyrics[activeLineIdx]?.text}</p></>
   );
 });

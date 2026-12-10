@@ -1,25 +1,24 @@
-# AURA — AI-Directed OLED Music Visualizer & Synced Lyrics
+# AURA · 3D Listening Room
 
-A lightweight, 60fps pure-OLED dark-room music stage with instant song search, real-time word-synced lyrics, album-matched GPU perimeter edge lighting, and autonomous + optional Gemini AI vibe direction.
+Play **Night Signal**, a 2:40 electronic spoken-word original with the recording and word timings included on the site. Drag the sculpture or use the arrow keys to turn it. Switch between Knot, Ribbon and Bloom while the track plays. [Open the listening room](https://pranjal3125.github.io/aura-music/)
 
-## Live Demo
-👉 **https://pranjal3125.github.io/aura-music/**
+## Playback and lyrics
 
-## Key Features
-- **Instant Song Search & Full Streams**: Search Hindi, Bollywood, Punjabi, Indie & Global tracks with direct 320kbps streams, YouTube full-track playback, Apple catalog search, and local audio drag-and-drop.
-- **13 Real-Time Synced Lyric Visual Worlds**: Powered by LRCLIB with word-level cursor tracking across `Apple UI Reel`, `Signal Sculpture`, `Constellation`, `Fisheye`, `Branches`, `Web`, `Tunnel`, `Mirror`, `Glitch`, `Kinetic`, `Liquid`, `Editorial Serif`, and `Codestyle`.
-- **GPU Perimeter Edge Lighting (`LumnEdgeCanvas`)**: 5 reactive ambient modes (`Lumn Vivid`, `Laser Orbit`, `Violet Prism`, `Breathing Aura`, `Off`) driven by live BPM groove & vocal impulse detection.
-- **Autonomous Vibe Brain + Optional Gemini Director**: Automatically adapts color palette, lyric stage, edge lighting, and particle atmosphere (`Cosmos`, `Rain`, `Embers`) to every song.
-- **Dual-Monitor Companion Mode**: Open `?mode=companion` (`C`) on a second monitor for a synced spinning vinyl + edge lighting display.
-- **Resilient User Preferences**: Persists volume, 3-band EQ, preset locks, and visual modes across `localStorage` and cookies with automatic sanitization.
+- Search for a recording, choose a radio station, or open a local audio file. Catalog playback checks the duration of a matching full recording. If a provider cannot play it, the player offers a retry and local audio. **Instrumental demo** plays Phase Shift, a separate eight-bar loop.
+- Open **Lyrics and queue** to see the timing source, match another recording, import a timestamped `.lrc` file, or adjust the offset. Enhanced LRC supplies word times. Ordinary LRC supplies line times. Plain lyrics are available to read separately.
+- Select **Starboy Noir** for Scattered Words. Each timed cue appears at a different position. A single link briefly connects consecutive cues during continuous playback. With reduced motion enabled, text stays centered. [Open Starboy Noir](https://pranjal3125.github.io/aura-music/#starboy-noir)
+- The Studio includes 14 lyric worlds, edge lighting, visual presets and EQ. **Audio sources** accepts a microphone or shared tab when the browser supports capture. Open **Second screen** for a companion display synchronized with the player.
 
-## Local Development
+## Local development
 
-```bash
-npm install
-npm run dev       # Start Vite dev server
-npm test          # Run 25+ automated core & React UI tests
-npm run build     # Type-check with TypeScript and build production bundle
+```sh
+npm ci
+npm run dev
+npm test
+npm run build
+npm run test:browser
 ```
 
-On Windows, you can also double-click **`Start-AURA.bat`** to launch AURA locally.
+The browser suite opens an isolated Chrome profile and serves the production build on loopback. It checks the home layout, audio clock, imported lyrics, player controls and companion with deterministic media fixtures. Set `CHROME_PATH` to use a different Chrome executable. Set `AURA_CAPTURE_SCREENSHOTS_DIR` to save the desktop and mobile screenshots.
+
+On Windows, double-click **Start-AURA.bat** to open the development site.

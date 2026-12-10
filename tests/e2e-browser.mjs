@@ -4,12 +4,15 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { verifyLyricsPlayback } from './lyrics-browser.mjs';
 
 const CAPTURE_DIR = process.env.AURA_CAPTURE_SCREENSHOTS_DIR || '';
 if (CAPTURE_DIR) mkdirSync(CAPTURE_DIR, { recursive: true });
 
-const CHROME_PATH = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const CHROME_PATH = process.env.CHROME_PATH || (process.platform === 'win32'
+  ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' : '/usr/bin/google-chrome');
 const DIST_DIR = path.resolve('dist');
+if (!existsSync(path.join(DIST_DIR, 'index.html'))) throw new Error('Build the site with npm run build before running the browser suite.');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -17,6 +20,7 @@ const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.webp': 'image/webp',
   '.json': 'application/json',
   '.wav': 'audio/wav',
   '.mp3': 'audio/mpeg',
@@ -45,47 +49,63 @@ function makeSilentWav(seconds = 4, sampleRate = 8000) {
   return buf;
 }
 
+function sendFixtureFile(req, res, bytes, type) {
+  const size = bytes.length;
+  const headers = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*' };
+  let start = 0, end = size - 1;
+  let status = 200;
+  const rawRange = req.method === 'GET' ? req.headers.range?.trim() : undefined;
+  // Serve single byte ranges. Clients that send other units or multipart requests can receive the full file.
+  if (rawRange && /^bytes=/i.test(rawRange) && !rawRange.includes(',')) {
+    const range = /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
+    if (range && (range[1] || range[2])) {
+      start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+      if (range[1] && range[2]) end = Math.min(end, Number(range[2]));
+    } else {
+      start = size;
+    }
+    if (start > end || start >= size) {
+      res.writeHead(416, { ...headers, 'Content-Range': 'bytes */' + size, 'Content-Length': 0 }).end();
+      return;
+    }
+    status = 206;
+    headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+  }
+  res.writeHead(status, { ...headers, 'Content-Length': end - start + 1 });
+  res.end(req.method === 'HEAD' ? undefined : bytes.subarray(start, end + 1));
+}
+
 function startStaticServer() {
-  const wav = makeSilentWav(8);
+  const recordings = new Map();
+  const fixtureErrors = [];
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const urlPath = (req.url || '/').split('?')[0];
+      if (urlPath === '/preview.wav') {
+        fixtureErrors.push('The catalog player requested a preview');
+        res.writeHead(410).end();
+        return;
+      }
       if (urlPath === '/mock-audio.wav') {
-        const range = req.headers.range;
-        if (range) {
-          const match = /bytes=(\d+)-(\d*)/.exec(range);
-          const start = match ? parseInt(match[1], 10) : 0;
-          const end = match && match[2] ? Math.min(wav.length - 1, parseInt(match[2], 10)) : wav.length - 1;
-          const chunk = wav.subarray(start, end + 1);
-          res.writeHead(206, {
-            'Content-Type': 'audio/wav',
-            'Content-Range': `bytes ${start}-${end}/${wav.length}`,
-            'Content-Length': String(chunk.length),
-            'Accept-Ranges': 'bytes',
-            'Access-Control-Allow-Origin': '*',
-          });
-          res.end(chunk);
-        } else {
-          res.writeHead(200, {
-            'Content-Type': 'audio/wav',
-            'Content-Length': String(wav.length),
-            'Accept-Ranges': 'bytes',
-            'Access-Control-Allow-Origin': '*',
-          });
-          res.end(wav);
+        const length = Number(new URL(req.url, 'http://localhost').searchParams.get('duration')) || 30;
+        if (!Number.isInteger(length) || length < 1 || length > 300) {
+          fixtureErrors.push('Invalid fixture duration');
+          res.writeHead(400).end();
+          return;
         }
+        if (!recordings.has(length)) recordings.set(length, makeSilentWav(length));
+        sendFixtureFile(req, res, recordings.get(length), 'audio/wav');
         return;
       }
       const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
       const fullPath = path.join(DIST_DIR, rel);
       const target = existsSync(fullPath) ? fullPath : path.join(DIST_DIR, 'index.html');
       const ext = path.extname(target);
-      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-      res.end(readFileSync(target));
+      sendFixtureFile(req, res, readFileSync(target), MIME_TYPES[ext] || 'application/octet-stream');
     });
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
-      resolve({ server, port: addr.port });
+      resolve({ server, port: addr.port, fixtureErrors });
     });
   });
 }
@@ -99,8 +119,13 @@ class CdpClient {
   }
   async connect() {
     await new Promise((resolve, reject) => {
-      this.ws.addEventListener('open', resolve, { once: true });
-      this.ws.addEventListener('error', reject, { once: true });
+      const timeout = setTimeout(() => reject(new Error('Chromium did not accept the test connection')), 12000);
+      this.ws.addEventListener('open', () => { clearTimeout(timeout); resolve(); }, { once: true });
+      this.ws.addEventListener('error', () => { clearTimeout(timeout); reject(new Error('Cannot connect to Chromium')); }, { once: true });
+    });
+    this.ws.addEventListener('close', () => {
+      for (const { reject } of this.pending.values()) reject(new Error('Chromium closed the test session'));
+      this.pending.clear();
     });
     this.ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(String(ev.data));
@@ -122,7 +147,11 @@ class CdpClient {
   send(method, params = {}) {
     const id = ++this.id;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('Timed out waiting for Chromium ' + method)); }, 15000);
+      this.pending.set(id, {
+        resolve(value) { clearTimeout(timer); resolve(value); },
+        reject(error) { clearTimeout(timer); reject(error); },
+      });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -137,58 +166,89 @@ class CdpClient {
     }
     return res.result?.value;
   }
+  async waitUntil(expression, description, timeout = 10000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      if (await this.evalExpr('Boolean(' + expression + ')')) return;
+      await delay(85);
+    }
+    throw new Error('Timed out waiting for ' + description);
+  }
   close() {
     this.ws.close();
   }
 }
 
-async function waitForJson(url, tries = 40) {
-  for (let i = 0; i < tries; i++) {
+async function waitForPage(profile, child, readLaunchError) {
+  const deadline = Date.now() + 20000;
+  const activePort = path.join(profile, 'DevToolsActivePort');
+  while (Date.now() < deadline) {
+    if (readLaunchError()) throw readLaunchError();
+    if (child.exitCode !== null || child.signalCode) throw new Error('Chromium exited before opening its test session (' + (child.exitCode ?? child.signalCode) + ')');
     try {
-      const r = await fetch(url);
-      if (r.ok) return await r.json();
+      const port = Number(readFileSync(activePort, 'utf8').split(/\r?\n/, 1)[0]);
+      if (Number.isInteger(port) && port > 0) {
+        const response = await fetch('http://127.0.0.1:' + port + '/json/list', { signal: AbortSignal.timeout(800) });
+        if (response.ok) {
+          const pages = await response.json();
+          const page = pages.find(target => target.type === 'page' && target.webSocketDebuggerUrl);
+          if (page) return page;
+        }
+      }
     } catch {
-      // retry
+      // Chrome creates this file after starting its isolated profile.
     }
     await new Promise((r) => setTimeout(r, 150));
   }
-  throw new Error(`Timed out waiting for ${url}`);
+  throw new Error('Timed out waiting for Chromium to publish its test page');
 }
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const { server, port } = await startStaticServer();
+const { server, port, fixtureErrors } = await startStaticServer();
 const userDataDir = mkdtempSync(path.join(tmpdir(), 'aura-chrome-e2e-'));
-const cdpPort = 9330 + Math.floor(Math.random() * 400);
 const baseUrl = `http://127.0.0.1:${port}/`;
 
 const chrome = spawn(
   CHROME_PATH,
   [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-sandbox',
-    `--remote-debugging-port=${cdpPort}`,
+    ...(process.env.AURA_CHROME_DISPLAY === 'x11' ? ['--ozone-platform=x11', '--use-gl=angle', '--use-angle=gl'] : ['--headless=new']),
+    ...(process.platform === 'win32' ? ['--disable-gpu'] : []),
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--no-first-run',
+    '--remote-debugging-address=127.0.0.1',
+    '--remote-debugging-port=0',
     `--user-data-dir=${userDataDir}`,
     '--autoplay-policy=no-user-gesture-required',
     '--window-size=1440,900',
     'about:blank',
   ],
-  { stdio: 'ignore' }
+  { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
 );
+let browserDiagnostics = '';
+let launchError;
+chrome.once('error', error => { launchError = error; });
+chrome.stderr.on('data', chunk => { browserDiagnostics = (browserDiagnostics + chunk).slice(-10000); });
 
 let client = null;
 const pageErrors = [];
 const consoleErrors = [];
 const requestedUrls = [];
 
+async function capturePage(filename) {
+  if (!CAPTURE_DIR || !client) return;
+  const shot = await client.send('Page.captureScreenshot', { format: 'png' });
+  writeFileSync(path.join(CAPTURE_DIR, filename), Buffer.from(shot.data, 'base64'));
+}
+
 try {
-  const targets = await waitForJson(`http://127.0.0.1:${cdpPort}/json/list`);
-  const pageTarget = targets.find((t) => t.type === 'page') || targets[0];
-  assert.ok(pageTarget?.webSocketDebuggerUrl, 'No Chrome page target found');
+  console.log('Starting isolated Chromium playback and layout checks');
+  const pageTarget = await waitForPage(userDataDir, chrome, () => launchError);
 
   client = new CdpClient(pageTarget.webSocketDebuggerUrl);
   await client.connect();
+  console.log('Chromium connected');
 
   await client.send('Page.enable');
   await client.send('Runtime.enable');
@@ -247,6 +307,8 @@ try {
         };
         if (term.includes('starboy')) {
           item = { trackId: 102, trackName: 'Starboy', artistName: 'The Weeknd', collectionName: 'Starboy', trackTimeMillis: 230000 };
+        } else if (term.includes('unreleased studio test')) {
+          item = { trackId: 8817, trackName: 'Unreleased Studio Test', artistName: 'Fixture Quartet', collectionName: 'Test Sessions', trackTimeMillis: 120000 };
         } else if (term.includes('kesariya')) {
           item = { trackId: 103, trackName: 'Kesariya', artistName: 'Pritam & Arijit Singh', collectionName: 'Brahmastra', trackTimeMillis: 268000 };
         } else if (term.includes('tum hi ho')) {
@@ -269,7 +331,7 @@ try {
             {
               ...item,
               artworkUrl100: '',
-              previewUrl: `${baseUrl}mock-audio.wav`,
+              previewUrl: `${baseUrl}preview.wav`,
             },
           ],
         });
@@ -339,13 +401,15 @@ try {
           window.YT = {
             PlayerState: { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 },
             Player: function(el, opts) {
-              var audio = new Audio('${baseUrl}mock-audio.wav');
+              var durations = { jOF8gqpoPgs: 222, '3_g2un5M350': 231, NJAv_7lHUIU: 269, fsiPzT50ZiM: 262 };
+              var length = durations[opts.videoId] || 230;
+              var audio = new Audio('${baseUrl}mock-audio.wav?duration=' + length);
               var state = -1;
               var self = this;
               audio.addEventListener('play', function() { state = 1; opts.events && opts.events.onStateChange && opts.events.onStateChange({ data: 1, target: self }); });
               audio.addEventListener('pause', function() { if (!audio.ended) { state = 2; opts.events && opts.events.onStateChange && opts.events.onStateChange({ data: 2, target: self }); } });
               audio.addEventListener('ended', function() { state = 0; opts.events && opts.events.onStateChange && opts.events.onStateChange({ data: 0, target: self }); });
-              this.loadVideoById = function() { audio.src = '${baseUrl}mock-audio.wav'; audio.currentTime = 0; audio.play().catch(function(){}); };
+              this.loadVideoById = function(id) { length = durations[id.videoId || id] || 230; audio.src = '${baseUrl}mock-audio.wav?duration=' + length; audio.play().catch(function(){}); };
               this.playVideo = function() { audio.play().catch(function(){}); };
               this.pauseVideo = function() { audio.pause(); };
               this.stopVideo = function() { audio.pause(); audio.currentTime = 0; };
@@ -354,9 +418,9 @@ try {
               this.mute = function() { audio.muted = true; };
               this.unMute = function() { audio.muted = false; };
               this.getCurrentTime = function() { return audio.currentTime || 0; };
-              this.getDuration = function() { return isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 8; };
+              this.getDuration = function() { return Number.isFinite(audio.duration) ? audio.duration : 0; };
               this.getPlayerState = function() { return state; };
-              this.destroy = function() { audio.pause(); audio.src = ''; };
+              this.destroy = function() { audio.pause(); audio.removeAttribute('src'); audio.load(); };
               setTimeout(function() { opts.events && opts.events.onReady && opts.events.onReady({ target: self }); }, 15);
             }
           };
@@ -386,7 +450,7 @@ try {
                   album: { name: 'Aashiqui 2' },
                   artists: { primary: [{ name: 'Mithoon' }, { name: 'Arijit Singh' }] },
                   image: [{ quality: '500x500', url: '' }],
-                  downloadUrl: [{ quality: '320kbps', url: `${baseUrl}mock-audio.wav` }],
+                  downloadUrl: [{ quality: '320kbps', url: `${baseUrl}mock-audio.wav?duration=262` }],
                 },
               ],
             },
@@ -405,7 +469,8 @@ try {
   });
 
   await client.send('Page.navigate', { url: baseUrl });
-  await delay(1400);
+  await client.waitUntil("document.querySelector('.room-track') && document.querySelector('.hero-exhibit canvas')", 'home and playable catalog');
+  console.log('Listening room loaded');
 
   // 0. Assert ZERO calls to dead Saavn/proxy endpoints and ZERO console errors on initial load!
   const deadCalls = requestedUrls.filter((u) =>
@@ -428,8 +493,7 @@ try {
     await delay(250);
     const homeHeaderTop = await client.evalExpr(`
       (() => {
-        const sc = document.querySelector('.overflow-y-auto');
-        const hdr = sc?.firstElementChild?.firstElementChild;
+        const hdr = document.querySelector('.room-header');
         return hdr ? hdr.getBoundingClientRect().top : -999;
       })()
     `);
@@ -442,13 +506,12 @@ try {
     await delay(220);
     const navOverlapCheck = await client.evalExpr(`
       (() => {
-        const labels = ['YT / Spotify Tab', 'Mic', '2nd Screen', 'Studio'];
-        return labels.map((lbl) => {
-          const btn = Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes(lbl));
-          if (!btn) return { lbl, ok: false, reason: 'missing' };
+        return ['.source-menu summary', '.room-studio', '.rail-bottom button'].map((selector) => {
+          const btn = document.querySelector(selector);
+          if (!btn) return { selector, ok: false, reason: 'missing' };
           const r = btn.getBoundingClientRect();
           const hit = document.elementFromPoint(r.left + r.width * 0.5, r.top + r.height * 0.5);
-          return { lbl, ok: btn.contains(hit), top: r.top, bottom: r.bottom, hitTag: hit?.tagName || null };
+          return { selector, ok: btn.contains(hit), top: r.top, bottom: r.bottom, hitTag: hit?.tagName || null };
         });
       })()
     `);
@@ -469,24 +532,20 @@ try {
     mobile: true,
   });
   await delay(200);
-  if (CAPTURE_DIR) {
-    const shot = await client.send('Page.captureScreenshot', { format: 'png' });
-    writeFileSync(path.join(CAPTURE_DIR, 'home-mobile.png'), Buffer.from(shot.data, 'base64'));
-  }
+  await capturePage('home-mobile.png');
   await client.evalExpr(`
     Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Studio')?.click();
   `);
   await delay(200);
   const mobileLayoutCheck = await client.evalExpr(`
     (() => {
-      const sc = document.querySelector('.overflow-y-auto');
-      const hdr = sc?.firstElementChild?.firstElementChild;
+      const hdr = document.querySelector('.room-header');
       const studioBtn = Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Studio');
       const r = studioBtn?.getBoundingClientRect();
       const hit = r ? document.elementFromPoint(r.left + r.width * 0.5, r.top + r.height * 0.5) : null;
       return {
         headerHeight: hdr ? hdr.getBoundingClientRect().height : 999,
-        scrollWidth: document.documentElement.scrollWidth,
+        scrollWidth: Math.max(document.documentElement.scrollWidth, document.querySelector('.listening-room').scrollWidth),
         studioClickable: Boolean(studioBtn && studioBtn.contains(hit)),
       };
     })()
@@ -509,13 +568,10 @@ try {
   await delay(200);
 
   const homeText = await client.evalExpr('document.body.innerText');
-  if (CAPTURE_DIR) {
-    const shot = await client.send('Page.captureScreenshot', { format: 'png' });
-    writeFileSync(path.join(CAPTURE_DIR, 'home-screen.png'), Buffer.from(shot.data, 'base64'));
-  }
+  await capturePage('home-screen.png');
   assert.ok(homeText.includes('AURA'), `Home should show AURA title: ${homeText}`);
   assert.ok(homeText.includes('Verci × Lumn'), `Home should show Verci × Lumn preset: ${homeText}`);
-  assert.ok(/play instantly/i.test(homeText), `Home should show Play Instantly grid: ${homeText}`);
+  assert.ok(/Listening room/i.test(homeText) && /Track library/i.test(homeText), 'Home must offer the 3D listening room and track library');
   assert.ok(homeText.includes('Husn') && homeText.includes('Anuv Jain'), 'Featured #8 should show authentic Husn by Anuv Jain');
   assert.ok(!/marshlemon|jain husn anuv/i.test(homeText), 'Featured grid must NOT contain Marshlemon knockoff');
 
@@ -524,31 +580,31 @@ try {
   await client.send('Emulation.setEmulatedMedia', {
     features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
   });
-  const shapes = await client.evalExpr(`
-    (async () => {
-      const probe = document.createElement('canvas');
-      probe.width = 64;
-      probe.height = 40;
-      const ctx = probe.getContext('2d');
-      const sample = () => {
-        ctx.clearRect(0, 0, 64, 40);
-        ctx.drawImage(document.querySelector('.hero-exhibit canvas'), 0, 0, 64, 40);
-        return probe.toDataURL();
-      };
-      const nextFrame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const results = [];
-      for (const button of document.querySelectorAll('.form-switch button')) {
-        button.click();
-        await nextFrame();
-        const pixels = sample();
-        await new Promise(resolve => setTimeout(resolve, 100));
-        results.push({ selected: button.getAttribute('aria-pressed'), pixels, still: pixels === sample() });
-      }
-      return results;
-    })()
-  `);
-  assert.equal(new Set(shapes.map(s => s.pixels)).size, 3, 'All three sculptures must render distinct pixels');
-  assert.ok(shapes.every(s => s.still && s.selected === 'true'), 'Reduced-motion preview must stay still');
+  // Read composited scene pixels. Chrome may release a WebGL drawing buffer after presenting it.
+  const clip = await client.evalExpr(`(() => {
+    const r = document.querySelector('.hero-exhibit canvas').getBoundingClientRect();
+    return { x: r.x + r.width * .27, y: r.y + r.height * .21, width: r.width * .46, height: r.height * .49, scale: .5 };
+  })()`);
+  const sample = async () => (await client.send('Page.captureScreenshot', { format: 'png', clip })).data;
+  await client.evalExpr("document.querySelector('.hero-exhibit canvas').style.opacity = '0'");
+  const background = await sample();
+  await client.evalExpr("document.querySelector('.hero-exhibit canvas').style.removeProperty('opacity')");
+  const rendered = new Set([background]);
+  for (const form of ['Knot', 'Ribbon', 'Bloom']) {
+    await client.evalExpr(`Array.from(document.querySelectorAll('.hero-exhibit .form-switch button')).find(b => b.textContent === '${form}').click()`);
+    await client.waitUntil(`document.querySelector('.hero-exhibit [aria-pressed="true"]')?.textContent === '${form}' &&
+      document.querySelector('.hero-exhibit canvas')?.dataset.auraSculpture === '${form}'`, form + ' sculpture');
+    const deadline = Date.now() + 6000;
+    let previous = '', settled = false;
+    while (Date.now() < deadline) {
+      await delay(120);
+      const pixels = await sample();
+      if (pixels === previous && !rendered.has(pixels)) { rendered.add(pixels); settled = true; break; }
+      previous = pixels;
+    }
+    assert.ok(settled, form + ' must paint a distinct, stationary sculpture with reduced motion');
+  }
+  console.log('Three reduced-motion sculptures verified with renderer:', await client.evalExpr("document.querySelector('.hero-exhibit canvas').dataset.sculptureRenderer"));
   await client.send('Emulation.setEmulatedMedia', { features: [] });
 
   const requestsBeforeDemo = requestedUrls.length;
@@ -569,10 +625,7 @@ try {
   await client.evalExpr(`document.querySelector('.stage-shapes button').click()`);
   await delay(180);
   assert.equal(await client.evalExpr(`document.querySelector('.stage-sculpture-art canvas').dataset.auraSculpture`), 'Knot');
-  if (CAPTURE_DIR) {
-    const shot = await client.send('Page.captureScreenshot', { format: 'png' });
-    writeFileSync(path.join(CAPTURE_DIR, 'sculpture-stage.png'), Buffer.from(shot.data, 'base64'));
-  }
+  await capturePage('sculpture-stage.png');
   await client.evalExpr(`document.querySelector('button[title="Back to Home"]').click()`);
   await delay(150);
 
@@ -583,17 +636,14 @@ try {
   await delay(200);
   const studioAboveClosedSearch = await client.evalExpr(`
     (() => {
-      const studioTitle = Array.from(document.querySelectorAll('div')).find(d => d.innerText?.trim() === 'AURA STUDIO');
-      const studioPanel = studioTitle?.closest('.fixed');
+      const studioPanel = document.querySelector('.studio-drawer');
       const inp = document.querySelector('input[placeholder*="Search any song"]');
       if (!studioPanel || !inp) return { ok: false, reason: 'missing' };
       const sr = studioPanel.getBoundingClientRect();
       const ir = inp.getBoundingClientRect();
-      // Point inside the overlap zone between StudioPopover left edge and SearchBar right edge
-      const overlapX = Math.min(sr.right - 20, Math.max(sr.left + 12, ir.right - 12));
-      const overlapY = ir.top + ir.height * 0.5;
-      const topEl = document.elementFromPoint(overlapX, overlapY);
-      return { ok: studioPanel.contains(topEl), topTag: topEl?.tagName || null };
+      const panelHit = document.elementFromPoint(sr.left + 18, sr.top + 19);
+      const searchHit = document.elementFromPoint(ir.left + 5, ir.top + ir.height * .5);
+      return { ok: studioPanel.contains(panelHit) && inp.contains(searchHit) };
     })()
   `);
   assert.equal(studioAboveClosedSearch.ok, true, `Closed SearchBar poked above StudioPopover: ${JSON.stringify(studioAboveClosedSearch)}`);
@@ -612,8 +662,7 @@ try {
     (() => {
       const inp = document.querySelector('input[placeholder*="Search any song"]');
       const dropdown = inp?.closest('.relative')?.querySelector('.oled-surface');
-      const studioTitle = Array.from(document.querySelectorAll('div')).find(d => d.innerText?.trim() === 'AURA STUDIO');
-      const studioPanel = studioTitle?.closest('.fixed');
+      const studioPanel = document.querySelector('.studio-drawer');
       if (!dropdown || !studioPanel) return { ok: false, reason: 'no-home-dropdown-or-studio' };
       const r = dropdown.getBoundingClientRect();
       const topEl = document.elementFromPoint(r.right - 20, r.top + 24);
@@ -665,15 +714,15 @@ try {
 
   // Reload page & verify 30% persisted!
   await client.send('Page.reload');
-  await delay(1400);
+  await client.waitUntil("document.querySelector('.room-header') && document.querySelector('.room-track')", 'restored home and catalog');
   const reloadedHome = await client.evalExpr('document.body.innerText');
-  assert.ok(/vol\s+30%\s+saved/i.test(reloadedHome), `Expected Vol 30% saved after reload, got: ${reloadedHome}`);
+  assert.ok(/output volume\s*30%/i.test(reloadedHome), 'Output volume must remain 30% after reload');
 
   // 2b. Click Quick-Try chip -> start song -> click AURA back to Home -> verify dropdown does NOT re-open!
   await client.evalExpr(`
     Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Tum Hi Ho')?.click();
   `);
-  await delay(650);
+  await client.waitUntil("document.querySelector('[data-results-open=true] .oled-surface button')", 'quick search results');
   const quickPickOk = await client.evalExpr(`
     (() => {
       const inp = document.querySelector('input[placeholder*="Search any song"]');
@@ -685,11 +734,11 @@ try {
     })()
   `);
   assert.equal(quickPickOk, true, 'Quick-try chip should open search results and allow starting song');
-  await delay(700);
+  await client.waitUntil("document.querySelector('button[title=\"Back to Home\"]')", 'selected search result');
   await client.evalExpr(`
     document.querySelector('button[title="Back to Home"]')?.click();
   `);
-  await delay(550);
+  await client.waitUntil("document.querySelector('.room-track')", 'return from search to the home catalog');
   const backHomeDropdownCount = await client.evalExpr(`
     (() => {
       const inp = document.querySelector('input[placeholder*="Search any song"]');
@@ -703,14 +752,14 @@ try {
   // 3. Click first featured Play Instantly track card -> verify playing stage mounts, lyrics display immediately, Apple UI mode renders, and Lyrics Drawer does NOT auto-open!
   const clickedSong = await client.evalExpr(`
     (() => {
-      const btn = Array.from(document.querySelectorAll('.oled-surface button')).find(b => /no lie|tum hi ho/i.test(b.innerText));
+      const btn = Array.from(document.querySelectorAll('.room-track')).find(b => /no lie|tum hi ho/i.test(b.innerText));
       if (!btn) return false;
       btn.click();
       return true;
     })()
   `);
   assert.equal(clickedSong, true, 'Could not find featured song card button to click');
-  await delay(1400);
+  await client.waitUntil("Number(document.querySelector('[aria-label=\"Seek playback\"]')?.max) > 30 && !document.querySelector('.stage-visual')?.hidden", 'first full catalog track');
 
   const onPlayingStage = await client.evalExpr(`Boolean(document.querySelector('button[title*="Lyrics Timeline"]'))`);
   assert.equal(onPlayingStage, true, 'Expected Playing Stage dock to be mounted');
@@ -721,15 +770,13 @@ try {
     /no lie|feel your eyes|next lyric up/i.test(playingBody),
     `Expected visible lyrics or upcoming preview, got: ${playingBody}`
   );
-  if (CAPTURE_DIR) {
-    const shot = await client.send('Page.captureScreenshot', { format: 'png' });
-    writeFileSync(path.join(CAPTURE_DIR, 'stage-nolie-apple-pay.png'), Buffer.from(shot.data, 'base64'));
-  }
+  await capturePage('stage-catalog-desktop.png');
 
   // 4. Switch visual worlds (Fisheye, Constellation, Cyber) and verify Cyber preserves the EXACT canvas DOM node across auto-advance rollover!
   for (const worldLabel of ['Fisheye', 'Constellation', 'Cyber']) {
     await client.evalExpr(`
-      Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === '${worldLabel}')?.click();
+      document.querySelector('.stage-worlds summary').click();
+      Array.from(document.querySelectorAll('.stage-worlds button')).find(b => b.textContent.trim() === '${worldLabel}')?.click();
     `);
     await delay(180);
     if (worldLabel === 'Constellation' || worldLabel === 'Cyber') {
@@ -757,12 +804,12 @@ try {
   await delay(80);
   const rolloverCanvas = await client.evalExpr(`document.querySelector('canvas[data-aura-stage-canvas="true"]') === window.__cyberCanvasEl`);
   assert.equal(rolloverCanvas, true, 'Exact stage canvas node must remain continuously mounted during Next rollover in Cyber');
-  await delay(900);
+  await client.waitUntil("document.querySelector('.stage-track-name strong')?.textContent.toLowerCase().includes('starboy') && !document.querySelector('.stage-visual')?.hidden", 'full Starboy rollover');
   const afterRolloverCheck = await client.evalExpr(`
     (() => {
       const sameCanvas = document.querySelector('canvas[data-aura-stage-canvas="true"]') === window.__cyberCanvasEl;
-      const cyberBtn = Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Cyber');
-      const cyberActive = cyberBtn ? cyberBtn.className.includes('text-black') : false;
+      const cyberBtn = Array.from(document.querySelectorAll('.stage-worlds button')).find(b => b.textContent.trim() === 'Cyber');
+      const cyberActive = cyberBtn?.getAttribute('aria-pressed') === 'true';
       return { sameCanvas, cyberActive };
     })()
   `);
@@ -775,16 +822,17 @@ try {
       const bar = document.querySelector('[data-aura-seekbar="true"]');
       if (bar) {
         const r = bar.getBoundingClientRect();
-        bar.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: r.left + r.width * 0.98, clientY: r.top + r.height * 0.5 }));
+        const duration = Number(bar.querySelector('input').max);
+        bar.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: r.left + r.width * (1 - .3 / duration), clientY: r.top + r.height * .5 }));
       }
     })()
   `);
-  await delay(1400);
+  await client.waitUntil("document.querySelector('.stage-track-name strong')?.textContent.includes('Kesariya') && Number(document.querySelector('[aria-label=\"Seek playback\"]')?.max) === 269", 'natural track end to advance to Kesariya');
   const afterAutoEnded = await client.evalExpr(`
     (() => {
       const sameCanvas = document.querySelector('canvas[data-aura-stage-canvas="true"]') === window.__cyberCanvasEl;
-      const cyberBtn = Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Cyber');
-      const cyberActive = cyberBtn ? cyberBtn.className.includes('text-black') : false;
+      const cyberBtn = Array.from(document.querySelectorAll('.stage-worlds button')).find(b => b.textContent.trim() === 'Cyber');
+      const cyberActive = cyberBtn?.getAttribute('aria-pressed') === 'true';
       const text = document.body.innerText;
       return { sameCanvas, cyberActive, text };
     })()
@@ -793,8 +841,8 @@ try {
   assert.equal(afterAutoEnded.cyberActive, true, 'Cyber must NOT revert to Apple UI after audio ended auto-advance');
   assert.ok(afterAutoEnded.text.includes('Kesariya'), `Expected ended rollover to advance to Kesariya, got: ${afterAutoEnded.text}`);
   assert.ok(
-    afterAutoEnded.text.includes('FULL') && afterAutoEnded.text.includes('+0.0s'),
-    `Kesariya must upgrade to FULL track with exact +0.0s sync: ${afterAutoEnded.text}`
+    await client.evalExpr(`document.querySelector('.stage-source-tag')?.textContent === 'Full' && +document.querySelector('[aria-label="Seek playback"]').max === 269`),
+    'Kesariya must use the full recording and its measured duration'
   );
   assert.equal(
     requestedUrls.some((u) => u.includes('lrclib.net/api/get') && u.toLowerCase().includes('kesariya')),
@@ -804,7 +852,8 @@ try {
 
   // Switch back to Apple UI for final check
   await client.evalExpr(`
-    Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Apple UI')?.click();
+    document.querySelector('.stage-worlds summary').click();
+    Array.from(document.querySelectorAll('.stage-worlds button')).find(b => b.textContent.trim() === 'Apple UI')?.click();
   `);
   await delay(220);
 
@@ -859,7 +908,7 @@ try {
     mobile: true,
   });
   await delay(200);
-  await client.evalExpr(`document.body.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 80, clientY: 80 }))`);
+  await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 80, y: 360 });
   await delay(150);
   const mobileStageTopCheck = await client.evalExpr(`
     (() => {
@@ -875,13 +924,18 @@ try {
   `);
   assert.equal(mobileStageTopCheck.inViewport, true, `Mobile Playing Stage Studio button clipped off-screen: ${JSON.stringify(mobileStageTopCheck)}`);
   assert.equal(mobileStageTopCheck.clickable, true, `Mobile Playing Stage Studio button not clickable: ${JSON.stringify(mobileStageTopCheck)}`);
+  const playerTile = await client.evalExpr(`(() => {
+    const rect = document.querySelector('[data-aura-yt-host]')?.getBoundingClientRect();
+    const scene = document.querySelector('.stage-scene')?.getBoundingClientRect();
+    return rect && scene ? { width: rect.width, height: rect.height, bottom: rect.bottom, sceneTop: scene.top } : null;
+  })()`);
+  assert.ok(playerTile && playerTile.width >= 200 && playerTile.height >= 200 && playerTile.sceneTop >= playerTile.bottom - 1,
+    'The official-player area and lyric stage must both have space on mobile: ' + JSON.stringify(playerTile));
+  await capturePage('stage-mobile.png');
   await client.send('Emulation.clearDeviceMetricsOverride');
   await delay(200);
 
-  if (CAPTURE_DIR) {
-    const shot = await client.send('Page.captureScreenshot', { format: 'png' });
-    writeFileSync(path.join(CAPTURE_DIR, 'stage-apple-ui.png'), Buffer.from(shot.data, 'base64'));
-  }
+  await capturePage('stage-apple-ui.png');
 
   // 4c. Open Lyrics Timeline Drawer -> verify coarse -5s/+5s, Replay, and tap-to-seek controls!
   const openedDrawerBtn = await client.evalExpr(`
@@ -947,20 +1001,36 @@ try {
 
   // 6. Test Companion Screen (?mode=companion) loads synced dark floating card from snapshot!
   await client.send('Page.navigate', { url: `${baseUrl}?mode=companion` });
-  await delay(900);
+  await client.waitUntil("document.body?.innerText.includes('Mujhko itna bataye koi')", 'synchronized companion lyrics');
   const compText = await client.evalExpr('document.body.innerText');
   assert.ok(
     compText.includes('Kesariya') && compText.includes('Mujhko itna bataye koi'),
     `Companion screen failed to render synced Kesariya snapshot: ${compText}`
   );
-  if (CAPTURE_DIR) {
-    const shot = await client.send('Page.captureScreenshot', { format: 'png' });
-    writeFileSync(path.join(CAPTURE_DIR, 'companion-screen.png'), Buffer.from(shot.data, 'base64'));
-  }
+  await capturePage('companion-screen.png');
 
+  await verifyLyricsPlayback({ client, baseUrl, delay, capturePage });
+  assert.deepEqual(fixtureErrors, []);
   assert.deepEqual(pageErrors, [], `Unexpected page runtime errors: ${JSON.stringify(pageErrors)}`);
   assert.deepEqual(consoleErrors, [], `Unexpected console errors during session: ${JSON.stringify(consoleErrors)}`);
   console.log('E2E_BROWSER_PASS: All real Chromium checks succeeded with 0 console errors & 0 runtime exceptions!');
+} catch (error) {
+  if (CAPTURE_DIR) {
+    let page = null;
+    if (client?.ws.readyState === WebSocket.OPEN) {
+      try {
+        page = await client.evalExpr(`({ title: document.title, path: location.pathname, viewport: [innerWidth, innerHeight],
+          renderer: document.querySelector('[data-sculpture-renderer]')?.dataset.sculptureRenderer,
+          body: document.body?.innerText.slice(0, 3500) })`);
+        await capturePage('failure.png');
+      } catch { /* Startup and closed-tab failures can have no page to capture. */ }
+    }
+    writeFileSync(path.join(CAPTURE_DIR, 'failure.json'), JSON.stringify({
+      error: error.stack || String(error), page, fixtureErrors, pageErrors, consoleErrors, chromium: browserDiagnostics,
+    }, null, 2));
+  }
+  if (browserDiagnostics) console.error(browserDiagnostics.trim());
+  throw error;
 } finally {
   try {
     client?.close();
@@ -973,8 +1043,11 @@ try {
     // ignore
   }
   server.close();
+  server.closeAllConnections();
   try {
-    rmSync(userDataDir, { recursive: true, force: true });
+    if (path.dirname(path.resolve(userDataDir)) === path.resolve(tmpdir()) && path.basename(userDataDir).startsWith('aura-chrome-e2e-')) {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+    }
   } catch {
     // ignore locked chrome files on windows
   }

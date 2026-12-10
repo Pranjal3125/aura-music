@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { ArrowRight, Check, Heart, Navigation, Sparkles } from 'lucide-react';
 import type { AudioPulseState, LyricLine, SongItem, VibeBlueprint } from '../types';
 import { getWordVisualIcon, type LyricPhase } from '../services/lyricSync';
+import { startCanvasFrames } from '../engine/canvasFrames';
 
 interface AppleUiLyricsStageProps {
   song: SongItem;
@@ -198,31 +199,22 @@ export const AppleUiLyricsStage: React.FC<AppleUiLyricsStageProps> = React.memo(
 }) => {
   const cardFloatRef = useRef<HTMLDivElement | null>(null);
   const progressBarRef = useRef<HTMLDivElement | null>(null);
+  const redraw = useRef<() => void>(undefined);
 
   const { primary, secondary } = blueprint.palette;
 
   // Ultra-lightweight single compositor loop (strictly 1 card float transform + 1 scaleX bar, quantized!)
   // Tracks active DOM element identity so newly mounted cards/bars always sync on frame 0 without fighting React props.
   useEffect(() => {
-    let rafId = 0;
     let lastSc = -1;
     let lastTy = -999;
     let lastProg = -1;
     let lastFloatEl: HTMLDivElement | null = null;
     let lastProgEl: HTMLDivElement | null = null;
-    let lastTickMs = 0;
-
-    const tick = (now: number) => {
-      rafId = requestAnimationFrame(tick);
-      if (document.hidden) return;
-
+    const fps = window.matchMedia('(pointer: coarse)').matches ? 30 : 60;
+    const frames = startCanvasFrames((_now, _delta, moving) => {
       const curFloat = cardFloatRef.current;
       const curProg = progressBarRef.current;
-      const nodeSwapped = curFloat !== lastFloatEl || curProg !== lastProgEl;
-
-      // 60Hz ceiling on steady-state DOM writes keeps Blink RecalcStyle near zero while staying silky
-      if (!nodeSwapped && now - lastTickMs < 15) return;
-      lastTickMs = now;
 
       if (curFloat !== lastFloatEl) {
         lastFloatEl = curFloat;
@@ -239,8 +231,8 @@ export const AppleUiLyricsStage: React.FC<AppleUiLyricsStageProps> = React.memo(
       const beat = p.beat;
 
       if (curFloat) {
-        const sc = Math.round((1 + beat * 0.018 + voc * 0.008) * 160) / 160;
-        const ty = Math.round((-beat * 2.4 - voc * 0.8) * 4) / 4;
+        const sc = moving ? Math.round((1 + beat * 0.018 + voc * 0.008) * 160) / 160 : 1;
+        const ty = moving ? Math.round((-beat * 2.4 - voc * 0.8) * 4) / 4 : 0;
         if (sc !== lastSc || ty !== lastTy) {
           lastSc = sc;
           lastTy = ty;
@@ -249,16 +241,17 @@ export const AppleUiLyricsStage: React.FC<AppleUiLyricsStageProps> = React.memo(
       }
 
       if (curProg) {
-        const prog = Math.round(Math.min(1, Math.max(0.03, p.lineProgress ?? 0)) * 180) / 180;
+        const prog = Math.round(Math.min(1, Math.max(0, p.lineProgress)) * 180) / 180;
         if (prog !== lastProg) {
           lastProg = prog;
           curProg.style.transform = `scaleX(${prog.toFixed(4)})`;
         }
       }
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [audioPulseRef]);
+    }, fps, () => isPlaying);
+    redraw.current = frames.refresh;
+    return () => { frames.stop(); redraw.current = undefined; };
+  }, [audioPulseRef, isPlaying]);
+  useEffect(() => { redraw.current?.(); }, [activeLineIdx, activeWordIdx]);
 
   const currentLine = activeLineIdx >= 0 ? lyrics[activeLineIdx] : null;
   const prevLine = activeLineIdx > 0 ? lyrics[activeLineIdx - 1] : null;
@@ -275,21 +268,10 @@ export const AppleUiLyricsStage: React.FC<AppleUiLyricsStageProps> = React.memo(
 
   const variant = pickCardVariant(activeLineIdx);
   const wordCount = currentLine?.words.length || 0;
-  const wordProgress = wordCount > 0 ? (Math.max(0, activeWordIdx) + 1) / wordCount : 0;
+  const wordProgress = wordCount > 0 && activeWordIdx >= 0 ? (activeWordIdx + 1) / wordCount : 0;
   const isLongLine = Boolean(currentLine && (currentLine.text.length > 40 || wordCount >= 9));
 
-  const [singleWordDone, setSingleWordDone] = useState(false);
-  useEffect(() => {
-    setSingleWordDone(false);
-    if (variant === 'apple_pay' && wordCount <= 1 && currentLine && isPlaying) {
-      const timer = window.setTimeout(() => setSingleWordDone(true), 280);
-      return () => window.clearTimeout(timer);
-    }
-  }, [variant, activeLineIdx, wordCount, currentLine, isPlaying]);
-
-  const payDone =
-    variant === 'apple_pay' &&
-    (wordCount <= 1 ? singleWordDone : activeWordIdx >= Math.max(1, Math.floor(wordCount / 2)));
+  const payDone = variant === 'apple_pay' && wordCount > 0 && activeWordIdx >= Math.floor(wordCount / 2);
 
   const activeWordText =
     currentLine && activeWordIdx >= 0 && currentLine.words[activeWordIdx]

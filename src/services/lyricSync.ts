@@ -12,8 +12,6 @@ export interface LyricCursorState {
   phase: LyricPhase;
 }
 
-const VOCAL_ANTICIPATION_SEC = 0.14;
-
 function clamp01(v: number): number {
   return v <= 0 ? 0 : v >= 1 ? 1 : v;
 }
@@ -43,7 +41,7 @@ export function computeLyricCursor(
 
   const safeCur = Number.isFinite(currentTimeSec) ? currentTimeSec : 0;
   const safeOff = Number.isFinite(lyricOffsetSec) ? lyricOffsetSec : 0;
-  const t = safeCur + safeOff + VOCAL_ANTICIPATION_SEC;
+  const t = safeCur + safeOff;
 
   // Before the first lyric starts -> Intro phase with upcoming line 0 visible
   if (t < lyrics[0].start) {
@@ -96,16 +94,16 @@ export function computeLyricCursor(
       ? nextLine.start - 0.01
       : line.end + 1.35;
 
-  if (t <= holdEnd) {
+  if (line.wordTiming ? t < line.end : t <= holdEnd) {
     let wordIdx = -1;
     const words = line.words;
     for (let j = words.length - 1; j >= 0; j--) {
-      if (t >= words[j].start) {
+      if (t >= words[j].start && (line.wordTiming !== 'explicit' || t < words[j].end)) {
         wordIdx = j;
         break;
       }
     }
-    if (wordIdx === -1 && words.length > 0) wordIdx = 0;
+    if (wordIdx === -1 && words.length > 0 && line.wordTiming !== 'explicit') wordIdx = 0;
 
     const lineSpanEnd =
       words.length > 0 ? Math.max(line.end, words[words.length - 1].end) : line.end;

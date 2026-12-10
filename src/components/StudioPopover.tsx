@@ -26,6 +26,7 @@ import type { EqBands } from '../services/settingsStorage';
 export const LYRIC_STYLES: Array<{ id: LyricStyleId; label: string }> = [
   { id: 'apple_ui', label: 'Apple UI' },
   { id: 'sculpture', label: 'Sculpture' },
+  { id: 'star_map', label: 'Scattered Words' },
   { id: 'constellation', label: 'Constellation' },
   { id: 'fisheye', label: 'Fisheye' },
   { id: 'branches', label: 'Branches' },

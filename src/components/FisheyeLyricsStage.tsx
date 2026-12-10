@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import type { AudioPulseState, LyricLine, VibeBlueprint } from '../types';
 import { getWordVisualIcon } from '../services/lyricSync';
+import { startCanvasFrames } from '../engine/canvasFrames';
 
 interface FisheyeLyricsStageProps {
   currentLine: LyricLine;
@@ -10,6 +11,7 @@ interface FisheyeLyricsStageProps {
   activeWordIdx: number;
   blueprint: VibeBlueprint;
   visualIcons: boolean;
+  isPlaying: boolean;
   audioPulseRef: React.MutableRefObject<AudioPulseState>;
 }
 
@@ -21,43 +23,39 @@ export const FisheyeLyricsStage: React.FC<FisheyeLyricsStageProps> = React.memo(
   activeWordIdx,
   blueprint,
   visualIcons,
+  isPlaying,
   audioPulseRef,
 }) => {
   const lensRef = useRef<HTMLDivElement | null>(null);
   const { primary, secondary, accent } = blueprint.palette;
 
   useEffect(() => {
-    let rafId = 0;
+    const lens = lensRef.current;
+    if (!lens || !isPlaying) return;
     let lastSc = -1;
-    let lastTickMs = 0;
-    const tick = (now: number) => {
-      rafId = requestAnimationFrame(tick);
-      if (document.hidden) return;
-      if (now - lastTickMs < 16) return;
-      lastTickMs = now;
-      if (lensRef.current) {
-        const p = audioPulseRef.current;
-        const sub = p.subBass ?? p.bass;
-        const voc = p.vocal ?? p.mid;
-        const sc = Math.round((1 + sub * 0.045 + p.beat * 0.038 + voc * 0.015) * 160) / 160;
-        if (sc !== lastSc) {
-          lastSc = sc;
-          lensRef.current.style.transform = `translate3d(0,0,0) scale(${sc.toFixed(4)})`;
-        }
+    const fps = window.matchMedia('(pointer: coarse)').matches ? 30 : 60;
+    const frames = startCanvasFrames((_now, _dt, moving) => {
+      const p = audioPulseRef.current;
+      const sub = p.subBass ?? p.bass;
+      const voc = p.vocal ?? p.mid;
+      const sc = moving ? Math.round((1 + sub * 0.045 + p.beat * 0.038 + voc * 0.015) * 160) / 160 : 1;
+      if (sc !== lastSc) {
+        lastSc = sc;
+        lens.style.transform = `scale(${sc.toFixed(4)})`;
       }
+    }, fps);
+    return () => {
+      frames.stop();
+      lens.style.removeProperty('transform');
     };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [audioPulseRef]);
+  }, [audioPulseRef, isPlaying]);
 
   const words = currentLine.words;
-  const safeIdx = Math.max(0, activeWordIdx);
-  const heroWord = words[safeIdx]?.text || currentLine.text;
-  const prevWord = safeIdx > 0 ? words[safeIdx - 1]?.text : prevLine?.words[prevLine.words.length - 1]?.text || '';
-  const nextWord =
-    safeIdx < words.length - 1 ? words[safeIdx + 1]?.text : nextLine?.words[0]?.text || '';
+  const heroWord = words[activeWordIdx]?.text || '';
+  const prevWord = heroWord ? words[activeWordIdx - 1]?.text || prevLine?.words.at(-1)?.text : '';
+  const nextWord = heroWord ? words[activeWordIdx + 1]?.text || nextLine?.words[0]?.text : '';
   const heroIcon = visualIcons ? getWordVisualIcon(heroWord) : null;
-  const impactKey = `${activeLineIdx}-${safeIdx}`;
+  const impactKey = `${activeLineIdx}-${activeWordIdx}`;
   const heroSizeClass =
     heroWord.length >= 10
       ? 'text-2xl sm:text-4xl'
@@ -66,7 +64,7 @@ export const FisheyeLyricsStage: React.FC<FisheyeLyricsStageProps> = React.memo(
         : 'text-4xl sm:text-6xl';
 
   return (
-    <div className="relative z-10 w-full h-full flex flex-col items-center justify-center px-6 pt-14 pb-28 select-none">
+    <div className="stage-fisheye relative z-10 w-full h-full flex flex-col items-center justify-center px-6 select-none">
       {/* Optical Fisheye Glass Dome */}
       <div
         ref={lensRef}
@@ -94,7 +92,7 @@ export const FisheyeLyricsStage: React.FC<FisheyeLyricsStageProps> = React.memo(
         </div>
 
         {/* Center Optical Bulge Hero Word */}
-        <div
+        {heroWord && <div
           key={impactKey}
           className="relative my-2.5 px-7 max-w-full flex items-center justify-center gap-1.5 animate-fisheye-in"
         >
@@ -125,7 +123,7 @@ export const FisheyeLyricsStage: React.FC<FisheyeLyricsStageProps> = React.memo(
           {heroIcon && (
             <span className="relative text-2xl sm:text-3xl shrink-0 animate-aura-word-bloom">{heroIcon}</span>
           )}
-        </div>
+        </div>}
 
         {/* Bottom Curving Next Word */}
         <div className="min-h-[30px] text-base sm:text-xl font-grotesk font-semibold text-white/30 tracking-tight scale-90 transition-opacity duration-200 px-10 truncate max-w-full">
@@ -134,7 +132,7 @@ export const FisheyeLyricsStage: React.FC<FisheyeLyricsStageProps> = React.memo(
       </div>
 
       {/* Full Active Line Progress Ribbon */}
-      <div className="mt-4 sm:mt-5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 max-w-2xl shrink-0">
+      {currentLine.wordTiming !== 'estimated' && <div className="mt-4 sm:mt-5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 max-w-2xl shrink-0">
         {words.map((wd, idx) => {
           const isAct = idx === activeWordIdx;
           const isSung = idx < activeWordIdx;
@@ -153,7 +151,7 @@ export const FisheyeLyricsStage: React.FC<FisheyeLyricsStageProps> = React.memo(
             </span>
           );
         })}
-      </div>
+      </div>}
     </div>
   );
 });

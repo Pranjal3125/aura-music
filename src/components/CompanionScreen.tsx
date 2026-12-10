@@ -11,6 +11,7 @@ import type {
 import { ClickPulseOverlay } from './ClickPulseOverlay';
 import { LumnEdgeCanvas } from './LumnEdgeCanvas';
 import { SignalSculpture } from './SignalSculpture';
+import { StarMapCanvas } from './StarMapCanvas';
 
 export const COMPANION_SNAPSHOT_KEY = 'aura_companion_snapshot_v1';
 
@@ -29,6 +30,11 @@ function discreteKey(d: CompanionSyncMessage): string {
     Math.round(d.song.duration),
     d.isPlaying ? '1' : '0',
     d.currentLineText,
+    d.spotlightCue?.index,
+    d.spotlightCue?.text,
+    d.spotlightCue?.start,
+    d.demoCues,
+    d.lyricOffset,
     d.nextLineText || '',
     d.blueprint.moodName,
     d.blueprint.lyricStyle,
@@ -88,6 +94,7 @@ export const CompanionScreen: React.FC = () => {
     vocal: sync?.vocal ?? 0.1,
     energy: sync?.energy ?? 0.1,
     currentTime: sync?.currentTime ?? 0,
+    lyricOffset: sync?.lyricOffset ?? 0,
     duration: sync?.song.duration ?? 0,
     isPlaying: sync?.isPlaying ?? false,
     lastMsgMs: performance.now(),
@@ -114,7 +121,9 @@ export const CompanionScreen: React.FC = () => {
     document.title = 'AURA Companion — Lumn Edge Display';
     if (sync) applyPaletteVars(sync.blueprint.palette);
 
-    const channel = new BroadcastChannel('aura-vibe-sync');
+    if (typeof BroadcastChannel !== 'function') return;
+    let channel: BroadcastChannel;
+    try { channel = new BroadcastChannel('aura-vibe-sync'); } catch { return; }
     channelRef.current = channel;
 
     const announcePresence = () => {
@@ -154,6 +163,7 @@ export const CompanionScreen: React.FC = () => {
       liveTargetsRef.current.vocal = d.vocal ?? d.bass;
       liveTargetsRef.current.energy = d.energy ?? d.bass;
       liveTargetsRef.current.currentTime = d.currentTime;
+      liveTargetsRef.current.lyricOffset = d.lyricOffset ?? 0;
       liveTargetsRef.current.duration = d.song.duration;
       liveTargetsRef.current.isPlaying = d.isPlaying;
       liveTargetsRef.current.lastMsgMs = performance.now();
@@ -273,6 +283,39 @@ export const CompanionScreen: React.FC = () => {
   const { song, blueprint, isPlaying, currentTime, currentLineText, nextLineText } = sync;
   const { primary, secondary, accent } = blueprint.palette;
   const initProgress = song.duration > 0 ? Math.min(1, Math.max(0, currentTime / song.duration)) : 0;
+
+  if (blueprint.lyricStyle === 'star_map') {
+    return <main ref={rootRef} className="stage-companion-room" data-aura-star-map-companion="true">
+      {blueprint.edgeStyle !== 'off' && <div className="aura-edge-frame">
+        <LumnEdgeCanvas edgeStyle={blueprint.edgeStyle} palette={blueprint.palette} audioPulseRef={audioPulseRef} />
+      </div>}
+      <StarMapCanvas cue={sync.spotlightCue} songId={song.id} title={song.title} artist={song.artist}
+        caption={currentLineText || sync.spotlightCue?.text || song.title} playing={isPlaying}
+        readTime={() => {
+          const target = liveTargetsRef.current;
+          const sinceUpdate = target.isPlaying ? Math.min(1.8, (performance.now() - target.lastMsgMs) / 1000) : 0;
+          return target.currentTime + target.lyricOffset + sinceUpdate;
+        }} />
+      {sync.demoCues && <span className="stage-demo-cues">Demo cues</span>}
+      <div className="stage-companion-bar">
+        <div className="stage-track">
+          <div className="stage-art">{song.artworkUrl ? <img src={song.artworkUrl} alt="" /> : <Disc3 size={22} />}</div>
+          <div className="stage-track-name"><strong>{song.title}</strong><small>{song.artist}</small></div>
+        </div>
+        <div className="stage-playback">
+          <button type="button" title="Previous track" onClick={() => sendCommand('prev')}><SkipBack /></button>
+          <button type="button" className="stage-play" title="Play / Pause" onClick={() => sendCommand('toggle_play')}>
+            {isPlaying ? <Pause /> : <Play />}
+          </button>
+          <button type="button" title="Next track" onClick={() => sendCommand('next')}><SkipForward /></button>
+        </div>
+        <div className="stage-timeline"><span ref={timeLabelRef}>{fmt(currentTime)}</span>
+          <div className="stage-rail"><div ref={progressFillRef} className="stage-level" style={{ transform: 'scaleX(' + initProgress + ')' }} /></div>
+          <span>{fmt(song.duration)}</span>
+        </div>
+      </div>
+    </main>;
+  }
 
   return (
     <div

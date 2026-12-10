@@ -34,6 +34,7 @@ export interface AuraUserSettings {
 const VALID_LYRIC_STYLES: readonly LyricStyleId[] = [
   'apple_ui',
   'sculpture',
+  'star_map',
   'constellation',
   'fisheye',
   'branches',

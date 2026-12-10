@@ -1,50 +1,10 @@
-import { memo, useEffect, useRef, type RefObject } from 'react';
+import { memo, useEffect, useRef, useState, type RefObject } from 'react';
 import type { AudioPulseState, SculptureForm, VibePalette } from '../types';
+import { createSculptureRenderer, type SculptureFrame } from '../engine/sculptureRenderer';
 
 export const FORMS = ['Knot', 'Ribbon', 'Bloom'] as const;
 export type { SculptureForm } from '../types';
-export const SIGNAL_PALETTE: VibePalette = { primary: '#ccff64', secondary: '#639844', accent: '#f4ffcd' };
-
-const TAU = Math.PI * 2;
-const RING_COUNT = 184;
-const SIDES = 28;
-
-// Build cross-sections in the local normal plane of each curve. Only their projection
-// and their audio-driven radius change while a frame is on screen.
-function centerline(t: number, form: SculptureForm) {
-  if (form === 'Knot') {
-    const r = 0.87 + 0.35 * Math.cos(3 * t);
-    return [r * Math.cos(2 * t), r * Math.sin(2 * t) * 0.86, 0.53 * Math.sin(3 * t)];
-  }
-  const radius = form === 'Bloom' ? 0.87 + 0.22 * Math.cos(5 * t) : 0.96;
-  return [radius * Math.cos(t), radius * Math.sin(t) * 0.82, (form === 'Bloom' ? 0.24 : 0.47) * Math.sin(2 * t)];
-}
-
-function buildRings(form: SculptureForm) {
-  return Array.from({ length: RING_COUNT }, (_, index) => {
-    const t = index / RING_COUNT * TAU;
-    const [x, y, z] = centerline(t, form);
-    const ahead = centerline(t + 0.001, form);
-    const dx = ahead[0] - x, dy = ahead[1] - y, dz = ahead[2] - z;
-    const flat = Math.hypot(dx, dy), len = Math.hypot(flat, dz);
-    const nx = -dy / flat, ny = dx / flat;
-    const bx = -dz / len * ny, by = dz / len * nx, bz = flat / len;
-    const twist = form === 'Knot' ? t * 2 : t * 1.5;
-    const width = form === 'Ribbon' ? 0.45 : 0.28 + 0.05 * Math.sin(3 * t);
-    const height = form === 'Ribbon' ? 0.09 : 0.21;
-    const offsets = new Float32Array(SIDES * 3);
-    for (let j = 0; j < SIDES; j++) {
-      const angle = j / SIDES * TAU;
-      const a = width * Math.cos(angle), b = height * Math.sin(angle);
-      const u = a * Math.cos(twist) - b * Math.sin(twist);
-      const v = a * Math.sin(twist) + b * Math.cos(twist);
-      offsets[j * 3] = nx * u + bx * v;
-      offsets[j * 3 + 1] = ny * u + by * v;
-      offsets[j * 3 + 2] = bz * v;
-    }
-    return { x, y, z, t, offsets, depth: 0, band: Math.floor((0.5 + 0.49 * Math.sin(t)) * 31) };
-  });
-}
+export const SIGNAL_PALETTE: VibePalette = { primary: '#b8a3ff', secondary: '#738df6', accent: '#eeeaff' };
 
 interface SculptureProps {
   form: SculptureForm;
@@ -63,122 +23,231 @@ export function ShapePicker({ form, onChange }: { form: SculptureForm; onChange:
   );
 }
 
+const stills = {
+  Knot: new URL('../assets/sculptures/knot.webp', import.meta.url).href,
+  Ribbon: new URL('../assets/sculptures/ribbon.webp', import.meta.url).href,
+  Bloom: new URL('../assets/sculptures/bloom.webp', import.meta.url).href,
+};
+
 export const SignalSculpture = memo(function SignalSculpture({ form, palette = SIGNAL_PALETTE, pulseRef, playing = true }: SculptureProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const elapsedRef = useRef(0);
+  const [backend, setBackend] = useState<'webgl' | 'still'>('webgl');
+  const live = useRef({ form, palette, playing, pulseRef });
+  const invalidate = useRef<(() => void) | null>(null);
   const { primary, secondary, accent } = palette;
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (!canvas || !ctx) return;
-    const rings = buildRings(form);
-    const motion = matchMedia('(prefers-reduced-motion: reduce)');
-    let width = 0, height = 0, scale = 0;
-    let ink: CanvasGradient;
-    let raf = 0, previous = 0, elapsed = elapsedRef.current, visible = true;
-    let targetX = 0, targetY = 0, pointerX = 0, pointerY = 0;
+    live.current = { form, palette: { primary, secondary, accent }, playing, pulseRef };
+    invalidate.current?.();
+  }, [form, primary, secondary, accent, playing, pulseRef]);
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const canvas = el;
+    let renderer: ReturnType<typeof createSculptureRenderer> = null;
+    if (backend === 'webgl') {
+      try { renderer = createSculptureRenderer(canvas); } catch { /* GPU unavailable here. */ }
+      if (!renderer) { setBackend('still'); return; }
+    }
+    const ctx = backend === 'still' ? canvas.getContext('2d', { alpha: true }) : null;
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const coarse = window.matchMedia('(pointer: coarse)').matches;
+    const lowPower = (navigator.hardwareConcurrency || 8) <= 4;
+    const pointer = { yaw: 0, pitch: 0, hoverX: 0, hoverY: 0, id: -1, x: 0, y: 0 };
+    let width = 0, height = 0, raf = 0, lastTick = 0, lastDraw = 0, phase = 0;
+    let softX = 0, softY = 0, visible = true, active = true, invalid = true;
+    let pressure = 0, quality = lowPower ? 1.05 : coarse ? 1.35 : 1.70;
+    let poster: HTMLImageElement | undefined;
+    let posterForm: SculptureForm | undefined;
+
+    function changePoster(nextForm: SculptureForm) {
+      poster?.removeEventListener('load', requestDraw);
+      posterForm = nextForm;
+      poster = new Image();
+      poster.addEventListener('load', requestDraw);
+      poster.src = stills[nextForm];
+    }
 
     function draw() {
-      if (!ctx || !width || !height) return;
-      const p = pulseRef?.current;
-      const bass = p?.bass ?? 0;
-      const beat = p?.beat ?? 0;
-      const yaw = -0.32 + Math.sin(elapsed * 0.22) * 0.52 + pointerX * 0.28;
-      const tilt = 0.68 + Math.sin(elapsed * 0.16) * 0.18 + pointerY * 0.22;
-      const cy = Math.cos(yaw), sy = Math.sin(yaw), ct = Math.cos(tilt), st = Math.sin(tilt);
-      const zoom = scale * (1 + bass * 0.07 + beat * 0.035);
-      ctx.clearRect(0, 0, width, height);
-      ctx.save();
-      ctx.translate(width / 2, height / 2);
-      ctx.rotate(-0.28);
-      for (const r of rings) r.depth = (r.z * cy - r.x * sy) * ct + r.y * st;
-      rings.sort((a, b) => a.depth - b.depth);
-      ctx.strokeStyle = ink;
-      ctx.lineWidth = Math.max(0.78, Math.min(1.65, scale * 0.009));
-      for (const r of rings) {
-        const swell = 1 + (p?.spectrum[r.band] ?? 0) * 0.54 + 0.055 * Math.sin(r.t * 3 - elapsed);
-        ctx.beginPath();
-        for (let j = 0; j < r.offsets.length; j += 3) {
-          const x = r.x + swell * r.offsets[j], y = r.y + swell * r.offsets[j + 1], z = r.z + swell * r.offsets[j + 2];
-          const side = x * cy + z * sy, depth = z * cy - x * sy;
-          const perspective = zoom / (1 - (depth * ct + y * st) * 0.075);
-          const px = side * perspective, py = (y * ct - depth * st) * perspective;
-          if (j === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
+      if (!width || !height) return;
+      const { form, palette, pulseRef } = live.current;
+      if (renderer) {
+        const frame: SculptureFrame = {
+          form, palette, elapsed: phase,
+          yaw: -0.15 + Math.sin(phase * 0.20) * 0.52 + softX,
+          pitch: 0.13 + Math.cos(phase * 0.14) * 0.13 + softY,
+          roll: -0.32 + Math.sin(phase * 0.16) * 0.075,
+          pulse: motion.matches ? undefined : pulseRef?.current,
+        };
+        renderer.draw(frame);
+      } else if (ctx) {
+        if (posterForm !== form) changePoster(form);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (poster?.complete && poster.naturalWidth) {
+          const pulse = motion.matches ? 0 : (pulseRef?.current.bass ?? 0) * 0.035;
+          const edge = Math.min(canvas.width, canvas.height) * (1 + pulse);
+          ctx.save();
+          ctx.translate(canvas.width * 0.5, canvas.height * 0.5);
+          ctx.rotate(Math.sin(softX) * 0.12);
+          ctx.scale(1 - Math.abs(Math.sin(softX)) * 0.10, 1 - Math.abs(Math.sin(softY)) * 0.10);
+          ctx.drawImage(poster, -edge / 2, -edge / 2, edge, edge);
+          ctx.restore();
         }
-        ctx.closePath();
-        ctx.fillStyle = '#0c110d';
-        ctx.globalAlpha = 0.82;
-        ctx.fill();
-        const light = 0.62 + 0.24 * r.depth + 0.13 * Math.cos(r.t * 3 - elapsed * 0.7);
-        ctx.globalAlpha = Math.min(1, Math.max(0.25, light + (p?.treble ?? 0) * 0.18));
-        ctx.stroke();
       }
-      ctx.restore();
     }
 
-    function frame(now: number) {
-      raf = requestAnimationFrame(frame);
-      if (now - previous < 1000 / 45 - 1) return;
-      elapsed += Math.min((now - previous) / 1000, 0.05);
-      previous = now;
-      pointerX += (targetX - pointerX) * 0.13;
-      pointerY += (targetY - pointerY) * 0.13;
-      draw();
-    }
-    function schedule() {
-      cancelAnimationFrame(raf);
-      if (document.hidden || !visible) return;
-      draw();
-      previous = performance.now();
-      if (playing && !motion.matches) raf = requestAnimationFrame(frame);
-    }
     function resize() {
-      if (!canvas || !ctx) return;
       width = canvas.clientWidth;
       height = canvas.clientHeight;
-      const dpr = Math.min(devicePixelRatio || 1, 1.75);
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      scale = Math.min(width / 3.1, height / 2.95);
-      ink = ctx.createLinearGradient(-scale, -scale * 0.5, scale * 0.86, scale * 0.65);
-      ink.addColorStop(0, secondary);
-      ink.addColorStop(0.34, primary);
-      ink.addColorStop(0.54, accent);
-      ink.addColorStop(0.78, primary);
-      ink.addColorStop(1, secondary);
-      draw();
+      if (!width || !height) return;
+      const pixelBudget = lowPower || coarse ? 380_000 : 720_000;
+      const dpr = Math.min(window.devicePixelRatio || 1, quality, Math.sqrt(pixelBudget / (width * height)));
+      const w = Math.max(1, Math.round(width * dpr)), h = Math.max(1, Math.round(height * dpr));
+      if (w !== canvas.width || h !== canvas.height) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      renderer?.resize(w, h);
+      requestDraw();
     }
-    function steer(e: PointerEvent) {
-      if (!canvas || e.pointerType === 'touch' || motion.matches) return;
-      const bounds = canvas.getBoundingClientRect();
-      targetX = (e.clientX - bounds.left) / bounds.width * 2 - 1;
-      targetY = (e.clientY - bounds.top) / bounds.height * 2 - 1;
+
+    function tick(now: number) {
+      raf = 0;
+      if (!visible || document.hidden || !active) return;
+      const dt = lastTick ? now - lastTick : 16;
+      lastTick = now;
+      const moving = live.current.playing && !motion.matches && (!!renderer || !!live.current.pulseRef);
+      const wantedX = pointer.yaw + pointer.hoverX, wantedY = pointer.pitch + pointer.hoverY;
+      const settling = Math.abs(wantedX - softX) + Math.abs(wantedY - softY) > 0.002;
+      const rate = lowPower || coarse || quality < 1.05 ? 30 : 60;
+      if (invalid || now - lastDraw >= 1000 / rate - 1) {
+        const frameDt = Math.min(0.05, Math.max(0, now - (lastDraw || now)) / 1000);
+        if (moving) phase += frameDt;
+        const response = motion.matches ? 1 : 1 - Math.exp(-Math.max(frameDt, 1 / 60) * 13);
+        softX += (wantedX - softX) * response;
+        softY += (wantedY - softY) * response;
+        lastDraw = now;
+        invalid = false;
+        draw();
+      }
+      if (moving && renderer && quality > 0.8) {
+        pressure = dt > 36 ? pressure + 1 : Math.max(0, pressure - 0.2);
+        if (pressure > 10) {
+          quality = Math.max(0.8, quality * 0.76);
+          pressure = 0;
+          resize();
+        }
+      }
+      if ((moving || settling || invalid) && !raf) raf = requestAnimationFrame(tick);
     }
-    function recenter() { targetX = targetY = 0; }
-    const resizeObserver = new ResizeObserver(resize);
-    const intersection = new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; schedule(); });
-    resizeObserver.observe(canvas);
+
+    function requestDraw() {
+      invalid = true;
+      if (active && visible && !document.hidden && !raf) raf = requestAnimationFrame(tick);
+    }
+    function visibility() {
+      cancelAnimationFrame(raf);
+      raf = 0;
+      lastTick = lastDraw = 0;
+      requestDraw();
+    }
+    function loseContext(event: Event) {
+      event.preventDefault();
+      setBackend('still');
+    }
+    function down(e: PointerEvent) {
+      if (pointer.id >= 0 || e.button !== 0) return;
+      pointer.id = e.pointerId;
+      pointer.x = e.clientX;
+      pointer.y = e.clientY;
+      pointer.hoverX = pointer.hoverY = 0;
+      if (canvas.isConnected) {
+        try { canvas.setPointerCapture(e.pointerId); } catch { /* The pointer can already have been cancelled. */ }
+      }
+      canvas.style.cursor = 'grabbing';
+    }
+    function move(e: PointerEvent) {
+      if (pointer.id === e.pointerId) {
+        const span = Math.max(140, Math.min(width, height));
+        pointer.yaw += (e.clientX - pointer.x) * 5 / span;
+        pointer.pitch = Math.max(-1.28, Math.min(1.28, pointer.pitch + (e.clientY - pointer.y) * 3 / span));
+        pointer.x = e.clientX;
+        pointer.y = e.clientY;
+      } else if (e.pointerType === 'mouse' && !motion.matches && pointer.id === -1) {
+        const box = canvas.getBoundingClientRect();
+        pointer.hoverX = ((e.clientX - box.left) / (box.width || 1) - 0.5) * 0.36;
+        pointer.hoverY = ((e.clientY - box.top) / (box.height || 1) - 0.5) * 0.22;
+      } else return;
+      if (!raf) requestDraw();
+    }
+    function release(e: PointerEvent) {
+      if (pointer.id !== e.pointerId) return;
+      pointer.id = -1;
+      if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+      canvas.style.cursor = 'grab';
+    }
+    function leave() {
+      pointer.hoverX = pointer.hoverY = 0;
+      requestDraw();
+    }
+    function key(e: KeyboardEvent) {
+      switch (e.key) {
+        case 'ArrowLeft': pointer.yaw -= 0.24; break;
+        case 'ArrowRight': pointer.yaw += 0.24; break;
+        case 'ArrowUp': pointer.pitch = Math.max(-1.28, pointer.pitch - 0.2); break;
+        case 'ArrowDown': pointer.pitch = Math.min(1.28, pointer.pitch + 0.2); break;
+        case 'Home': pointer.yaw = pointer.pitch = pointer.hoverX = pointer.hoverY = phase = 0; break;
+        default: return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      requestDraw();
+    }
+    invalidate.current = requestDraw;
+    const sizing = new ResizeObserver(resize);
+    const intersection = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      visibility();
+    });
+    sizing.observe(canvas);
     intersection.observe(canvas);
     resize();
-    schedule();
-    canvas.addEventListener('pointermove', steer);
-    canvas.addEventListener('pointerleave', recenter);
-    motion.addEventListener('change', schedule);
-    document.addEventListener('visibilitychange', schedule);
+    canvas.addEventListener('pointerdown', down);
+    canvas.addEventListener('pointermove', move);
+    canvas.addEventListener('pointerup', release);
+    canvas.addEventListener('pointercancel', release);
+    canvas.addEventListener('lostpointercapture', release);
+    canvas.addEventListener('pointerleave', leave);
+    canvas.addEventListener('keydown', key);
+    canvas.addEventListener('webglcontextlost', loseContext);
+    document.addEventListener('visibilitychange', visibility);
+    motion.addEventListener('change', visibility);
     return () => {
-      elapsedRef.current = elapsed;
+      active = false;
+      invalidate.current = null;
       cancelAnimationFrame(raf);
-      resizeObserver.disconnect();
+      sizing.disconnect();
       intersection.disconnect();
-      canvas.removeEventListener('pointermove', steer);
-      canvas.removeEventListener('pointerleave', recenter);
-      motion.removeEventListener('change', schedule);
-      document.removeEventListener('visibilitychange', schedule);
+      poster?.removeEventListener('load', requestDraw);
+      canvas.removeEventListener('pointerdown', down);
+      canvas.removeEventListener('pointermove', move);
+      canvas.removeEventListener('pointerup', release);
+      canvas.removeEventListener('pointercancel', release);
+      canvas.removeEventListener('lostpointercapture', release);
+      canvas.removeEventListener('pointerleave', leave);
+      canvas.removeEventListener('keydown', key);
+      canvas.removeEventListener('webglcontextlost', loseContext);
+      document.removeEventListener('visibilitychange', visibility);
+      motion.removeEventListener('change', visibility);
+      renderer?.dispose();
     };
-  }, [form, primary, secondary, accent, pulseRef, playing]);
+  }, [backend]);
 
-  return <canvas ref={canvasRef} data-aura-sculpture={form} className="signal-canvas" aria-hidden="true" />;
+  return <canvas
+    key={backend} ref={canvasRef} data-aura-sculpture={form} data-sculpture-renderer={backend}
+    className="signal-canvas" role="img" tabIndex={0}
+    aria-label={`${form} sculpture. Drag or use the arrow keys to rotate.`}
+    style={{ cursor: 'grab', touchAction: 'pan-y' }}
+  />;
 });

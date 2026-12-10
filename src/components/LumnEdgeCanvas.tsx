@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { startCanvasFrames } from '../engine/canvasFrames';
 import type { AudioPulseState, EdgeStyleId, VibePalette } from '../types';
 
 export type LumnCanvasElement = HTMLCanvasElement & {
@@ -6,6 +7,7 @@ export type LumnCanvasElement = HTMLCanvasElement & {
 };
 
 interface LumnEdgeCanvasProps {
+  animated?: boolean;
   edgeStyle: EdgeStyleId;
   palette: VibePalette;
   audioPulseRef: React.MutableRefObject<AudioPulseState>;
@@ -289,11 +291,14 @@ export const LumnEdgeCanvas: React.FC<LumnEdgeCanvasProps> = React.memo(({
   edgeStyle,
   palette,
   audioPulseRef,
+  animated = true,
 }) => {
   const canvasRef = useRef<LumnCanvasElement | null>(null);
   const [renderMode, setRenderMode] = useState<'webgl2' | '2d'>('webgl2');
-  const propsRef = useRef({ edgeStyle, palette });
-  propsRef.current = { edgeStyle, palette };
+  const propsRef = useRef({ edgeStyle, palette, animated });
+  propsRef.current = { edgeStyle, palette, animated };
+  const refreshRef = useRef<(() => void) | null>(null);
+  useEffect(() => { refreshRef.current?.(); }, [animated, edgeStyle, palette.primary, palette.secondary, palette.accent]);
 
   useEffect(() => {
     if (edgeStyle === 'off') return;
@@ -350,7 +355,7 @@ export const LumnEdgeCanvas: React.FC<LumnEdgeCanvasProps> = React.memo(({
     const resize = () => {
       cssW = window.innerWidth;
       cssH = window.innerHeight;
-      dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      dpr = Math.min(window.devicePixelRatio || 1, 1.5, Math.sqrt(1_800_000 / Math.max(1, cssW * cssH)));
       const pw = Math.max(1, Math.floor(cssW * dpr));
       const ph = Math.max(1, Math.floor(cssH * dpr));
       if (canvas.width !== pw || canvas.height !== ph) {
@@ -393,6 +398,7 @@ export const LumnEdgeCanvas: React.FC<LumnEdgeCanvasProps> = React.memo(({
       }
       contextLost = false;
       gl.viewport(0, 0, canvas.width, canvas.height);
+      refreshRef.current?.();
     };
 
     if (renderMode === 'webgl2') {
@@ -411,9 +417,7 @@ export const LumnEdgeCanvas: React.FC<LumnEdgeCanvasProps> = React.memo(({
     let targetA: [number, number, number] = [...curA];
 
     const spec16 = new Float32Array(16);
-    let prevNow = performance.now();
     let elapsed = 0;
-    let rafId = 0;
 
     const rgbCss = (rgb: [number, number, number], a: number) =>
       `rgba(${Math.round(rgb[0] * 255)},${Math.round(rgb[1] * 255)},${Math.round(rgb[2] * 255)},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
@@ -610,15 +614,8 @@ export const LumnEdgeCanvas: React.FC<LumnEdgeCanvasProps> = React.memo(({
     // Synchronous redraw hook used by .webm export so drawImage() never reads a cleared WebGL buffer
     canvas.__auraRedraw = renderFrame;
 
-    const tick = (now: number) => {
-      rafId = requestAnimationFrame(tick);
-      if (document.hidden) {
-        prevNow = now;
-        return;
-      }
-      const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) * 0.001));
-      prevNow = now;
-      elapsed += dt;
+    const tick = (_now: number, dt: number, moving: boolean) => {
+      if (moving) elapsed += dt;
 
       const { edgeStyle: curMode, palette: pal } = propsRef.current;
       if (curMode === 'off') return;
@@ -635,7 +632,7 @@ export const LumnEdgeCanvas: React.FC<LumnEdgeCanvasProps> = React.memo(({
         cachedAHex = pal.accent;
         targetA = hexToRgb01(cachedAHex);
       }
-      const colLerp = 1 - Math.exp(-4.5 * dt);
+      const colLerp = moving ? 1 - Math.exp(-4.5 * dt) : 1;
       for (let c = 0; c < 3; c++) {
         curP[c] += (targetP[c] - curP[c]) * colLerp;
         curS[c] += (targetS[c] - curS[c]) * colLerp;
@@ -645,9 +642,11 @@ export const LumnEdgeCanvas: React.FC<LumnEdgeCanvasProps> = React.memo(({
       renderFrame();
     };
 
-    rafId = requestAnimationFrame(tick);
+    const frames = startCanvasFrames(tick, gl ? 60 : 30, () => propsRef.current.animated && !contextLost);
+    refreshRef.current = frames.refresh;
     return () => {
-      cancelAnimationFrame(rafId);
+      frames.stop();
+      refreshRef.current = null;
       if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
       delete canvas.__auraRedraw;
       window.removeEventListener('resize', resize);

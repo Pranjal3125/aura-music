@@ -14,6 +14,7 @@ interface SearchBarProps {
 }
 
 function formatDur(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '—';
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
@@ -142,6 +143,7 @@ export const SearchBar: React.FC<SearchBarProps> = React.memo(({
   return (
     <div
       ref={containerRef}
+      data-results-open={open && query.trim().length >= 2}
       className={`relative ${open || focused ? 'z-[80]' : 'z-10'} ${compact ? 'flex-1 min-w-0 max-w-[430px]' : 'w-[min(92vw,600px)]'}`}
     >
       <div
@@ -177,6 +179,10 @@ export const SearchBar: React.FC<SearchBarProps> = React.memo(({
           onChange={(e) => {
             allowAutoOpenRef.current = true;
             setQuery(e.target.value);
+            setResults([]);
+            setHighlightIdx(-1);
+            setLoading(e.target.value.trim().length >= 2);
+            setOpen(e.target.value.trim().length >= 2);
           }}
           aria-label="Search songs and artists"
           placeholder={compact ? 'Search songs…' : 'Search any song or artist…'}
@@ -251,7 +257,7 @@ export const SearchBar: React.FC<SearchBarProps> = React.memo(({
                   >
                     <div className="relative w-11 h-11 rounded-lg overflow-hidden bg-zinc-900 shrink-0">
                       {song.artworkUrl ? (
-                        <img src={song.artworkUrl} alt={song.title} className="w-full h-full object-cover" />
+                        <img src={song.artworkUrl} alt="" decoding="async" className="w-full h-full object-cover" />
                       ) : (
                         <div className="w-full h-full flex items-center justify-center">
                           <Music2 className="w-4 h-4 text-white/30" />
@@ -288,10 +294,10 @@ export const SearchBar: React.FC<SearchBarProps> = React.memo(({
                             : 'bg-white/[0.07] text-white/55'
                       }`}
                     >
-                      {song.isFullTrack ? 'FULL' : '30s'}
+                      {song.isFullTrack ? 'Full' : 'Catalog'}
                     </span>
                     <span className="text-[11px] font-mono-code text-white/40 w-9 text-right">
-                      {formatDur(song.fullDuration || song.duration)}
+                      {formatDur(song.fullDuration || (song.isFullTrack ? song.duration : 0))}
                     </span>
                   </div>
                 </div>

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { startCanvasFrames } from '../engine/canvasFrames';
 
 interface AmbientParticlesProps {
   mode: 'stars' | 'cosmos' | 'rain' | 'embers' | 'none';
@@ -52,19 +53,7 @@ export const AmbientParticles: React.FC<AmbientParticlesProps> = React.memo(({ m
     };
     window.addEventListener('resize', onResize);
 
-    let rafId = 0;
-    let lastDrawMs = 0;
-    const draw = (now: number) => {
-      rafId = requestAnimationFrame(draw);
-      if (document.hidden) {
-        lastDrawMs = now;
-        return;
-      }
-      // Subtle ambient backdrop looks identical at ~30fps while cutting canvas compositing by 75%
-      if (lastDrawMs && now - lastDrawMs < 32) return;
-      const dt = lastDrawMs ? Math.min(0.08, (now - lastDrawMs) * 0.001) : 0.033;
-      lastDrawMs = now;
-
+    const draw = (now: number, dt: number) => {
       const t = now * 0.001;
       ctx.clearRect(0, 0, w, h);
 
@@ -105,9 +94,9 @@ export const AmbientParticles: React.FC<AmbientParticlesProps> = React.memo(({ m
       ctx.globalAlpha = 1;
     };
 
-    rafId = requestAnimationFrame(draw);
+    const frames = startCanvasFrames(draw, 30);
     return () => {
-      cancelAnimationFrame(rafId);
+      frames.stop();
       window.removeEventListener('resize', onResize);
     };
   }, [mode, color, accent]);

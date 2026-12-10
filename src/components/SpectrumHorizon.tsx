@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { startCanvasFrames } from '../engine/canvasFrames';
 import { AudioPulseState } from './CosmosLyricsCanvas';
 import { VibePalette } from '../types';
 
@@ -36,18 +37,7 @@ export const SpectrumHorizon: React.FC<SpectrumHorizonProps> = React.memo(({
     resize();
     window.addEventListener('resize', resize);
 
-    let rafId = 0;
-    let prevNow = performance.now();
-
-    const draw = (now: number) => {
-      rafId = requestAnimationFrame(draw);
-      if (document.hidden) {
-        prevNow = now;
-        return;
-      }
-      const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) * 0.001));
-      prevNow = now;
-
+    const draw = (_now: number, dt: number) => {
       const { palette: pal } = stateRef.current;
       const spec = audioPulseRef.current.spectrum;
       const w = canvas.width;
@@ -114,9 +104,9 @@ export const SpectrumHorizon: React.FC<SpectrumHorizonProps> = React.memo(({
       ctx.globalAlpha = 1;
     };
 
-    rafId = requestAnimationFrame(draw);
+    const frames = startCanvasFrames(draw, 45);
     return () => {
-      cancelAnimationFrame(rafId);
+      frames.stop();
       window.removeEventListener('resize', resize);
     };
   }, [visible, audioPulseRef]);

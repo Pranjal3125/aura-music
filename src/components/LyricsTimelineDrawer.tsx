@@ -14,9 +14,9 @@ import {
   Trash2,
   CheckCircle2,
   Filter,
+  FileUp,
 } from 'lucide-react';
 import type { LyricLine, LyricMatchSource, SongItem } from '../types';
-import { detectPreviewSectionCues } from '../services/musicApi';
 
 interface LyricsTimelineDrawerProps {
   open: boolean;
@@ -25,6 +25,8 @@ interface LyricsTimelineDrawerProps {
   lyrics: LyricLine[];
   lyricsLoading: boolean;
   lyricMatchSource: LyricMatchSource;
+  plainLyrics?: string;
+  onImportLrc?: (file: File) => void;
   matchedTrackInfo?: string;
   activeLineIdx: number;
   lyricOffset: number;
@@ -58,6 +60,8 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
   lyrics,
   lyricsLoading,
   lyricMatchSource,
+  plainLyrics,
+  onImportLrc,
   matchedTrackInfo,
   activeLineIdx,
   lyricOffset,
@@ -70,7 +74,6 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
   onSeekToLine,
   onSyncLineHere,
   onAdjustOffset,
-  onSetExactOffset,
   onResetOffset,
   onReplayTrack,
   onManualSearchLyrics,
@@ -94,13 +97,8 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
     if (!open || tab !== 'lyrics' || !activeRowRef.current) return;
     if (hoveringListRef.current || lineFilter.trim().length > 0) return;
     if (Date.now() < manualScrollUntilRef.current) return;
-    activeRowRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    activeRowRef.current.scrollIntoView({ behavior: 'auto', block: 'nearest' });
   }, [open, tab, activeLineIdx, lineFilter]);
-
-  const sectionCues = useMemo(
-    () => (!song.isFullTrack && lyrics.length > 0 ? detectPreviewSectionCues(lyrics, song.fullDuration) : []),
-    [song.isFullTrack, song.fullDuration, lyrics]
-  );
 
   const visibleLyrics = useMemo(() => {
     const q = lineFilter.trim().toLowerCase();
@@ -113,12 +111,9 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
   if (!open) return null;
 
   const isLive = song.source === 'live_tab' || song.source === 'live_mic';
-  const matchBadge =
-    lyricMatchSource === 'lrclib_synced'
-      ? 'SYNCED LRC'
-      : lyricMatchSource === 'lrclib_plain' || lyricMatchSource === 'lyrics_ovh_plain'
-        ? 'PLAIN TIMED'
-        : 'NO MATCH';
+  const synced = lyricMatchSource === 'original_score' || lyricMatchSource === 'lrclib_synced' || lyricMatchSource === 'imported_lrc';
+  const wordTimed = synced && lyrics.length > 0 && lyrics.every(line => line.wordTiming === 'explicit');
+  const matchBadge = synced ? (wordTimed ? 'TIMED WORDS' : 'TIMED LINES') : plainLyrics ? 'UNTIMED TEXT' : 'NO TIMESTAMPS';
 
   return (
     <div className="timeline-drawer fixed top-20 bottom-36 left-5 z-50 w-[min(92vw,396px)] oled-surface rounded-3xl flex flex-col overflow-hidden animate-panel-in">
@@ -172,7 +167,7 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
                 <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[9px] text-white/70 truncate">
                   {matchBadge}
                 </span>
-                {!song.isFullTrack && isSyncLocked && (
+                {isLive && isSyncLocked && (
                   <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-[9px] text-emerald-400">
                     LOCKED
                   </span>
@@ -236,29 +231,6 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
               </button>
             </div>
 
-            {/* 1-Click Section Cue Jumps for 30s Previews */}
-            {sectionCues.length > 0 && onSetExactOffset && (
-              <div className="flex items-center gap-1 flex-wrap pt-0.5">
-                <span className="text-[9px] text-white/40 uppercase tracking-wider mr-0.5">Jump:</span>
-                {sectionCues.map((cue) => {
-                  const isNear = Math.abs(lyricOffset - cue.offsetSec) < 2;
-                  return (
-                    <button
-                      key={cue.label}
-                      type="button"
-                      onClick={() => onSetExactOffset(cue.offsetSec)}
-                      className={`px-2 py-0.5 rounded-md text-[10px] cursor-pointer transition-colors ${
-                        isNear ? 'text-black font-semibold' : 'bg-white/[0.06] hover:bg-white/[0.14] text-white/75'
-                      }`}
-                      style={isNear ? { backgroundColor: accentColor } : undefined}
-                      title={`Jump preview sync to ${fmt(cue.offsetSec)}`}
-                    >
-                      {cue.label} ({fmt(cue.offsetSec)})
-                    </button>
-                  );
-                })}
-              </div>
-            )}
           </div>
 
           <form
@@ -287,6 +259,17 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
               Match
             </button>
           </form>
+          {onImportLrc && (
+            <label className="flex cursor-pointer items-center gap-2 px-4 py-2 text-xs text-white/75 hover:text-white focus-within:outline-2">
+              <FileUp size={14} /> Import timed lyrics (.lrc)
+              <input className="sr-only" type="file" accept=".lrc,text/plain" aria-label="Import timed lyrics"
+                onChange={event => {
+                  const file = event.currentTarget.files?.[0];
+                  if (file) onImportLrc(file);
+                  event.currentTarget.value = '';
+                }} />
+            </label>
+          )}
 
           {lyrics.length > 0 && (
             <div className="px-4 py-2 space-y-1.5">
@@ -309,11 +292,6 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
                   </button>
                 )}
               </div>
-              {!song.isFullTrack && (
-                <p className="text-[10px] text-white/45 leading-snug">
-                  30s iTunes previews start mid-song. Tap any line the moment you hear it to lock exact sync (auto-saved), or drop a local MP3 for automatic 0:00 full sync.
-                </p>
-              )}
             </div>
           )}
 
@@ -367,8 +345,10 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
           lyricsLoading ? (
             <div className="p-8 flex flex-col items-center justify-center gap-2 text-xs text-white/50">
               <Loader2 className="w-5 h-5 animate-spin" style={{ color: accentColor }} />
-              <span>Matching exact synced lyrics...</span>
+              <span>Finding timed lyrics…</span>
             </div>
+          ) : plainLyrics && !lyrics.length ? (
+            <p className="whitespace-pre-line px-3 py-2 text-sm leading-7 text-white/80">{plainLyrics}</p>
           ) : lyrics.length === 0 ? (
             <div className="p-8 text-center text-xs text-white/45 space-y-2">
               <p>
@@ -387,7 +367,7 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
           ) : (
             visibleLyrics.map(({ line, idx }) => {
               const active = idx === activeLineIdx;
-              const tapLocksSync = !song.isFullTrack || isLive;
+              const tapLocksSync = isLive;
               return (
                 <div
                   key={`${idx}-${line.start}`}
@@ -470,7 +450,7 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
                   </div>
                 </button>
                 <span className="text-[10px] font-mono-code text-white/40 shrink-0">
-                  {qSong.isFullTrack ? 'FULL' : '30s'}
+                  {qSong.fullDuration || qSong.duration ? fmt(qSong.fullDuration || qSong.duration) : 'Catalog'}
                 </span>
                 {!isCurrent && (
                   <button

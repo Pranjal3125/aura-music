@@ -3,6 +3,7 @@ export type SculptureForm = 'Knot' | 'Ribbon' | 'Bloom';
 export type LyricStyleId =
   | 'sculpture'
   | 'apple_ui'
+  | 'star_map'
   | 'constellation'
   | 'fisheye'
   | 'branches'
@@ -21,7 +22,7 @@ export type AmbientParticleId = 'cosmos' | 'rain' | 'embers' | 'none';
 
 export type EqPresetId = 'flat' | 'bass_boost' | 'late_night' | 'vocal_clarity' | 'concert';
 
-export type LyricMatchSource = 'lrclib_synced' | 'lrclib_plain' | 'lyrics_ovh_plain' | 'none';
+export type LyricMatchSource = 'original_score' | 'lrclib_synced' | 'imported_lrc' | 'lrclib_plain' | 'lyrics_ovh_plain' | 'none';
 
 export interface LyricWord {
   text: string;
@@ -34,6 +35,8 @@ export interface LyricLine {
   end: number;
   text: string;
   words: LyricWord[];
+  /** Enhanced LRC can timestamp a word or a multi-word phrase. */
+  wordTiming?: 'explicit' | 'estimated';
 }
 
 export interface SongItem {
@@ -45,7 +48,8 @@ export interface SongItem {
   fullDuration?: number;
   artworkUrl: string;
   audioUrl: string;
-  source: 'demo' | 'saavn' | 'youtube' | 'audius' | 'itunes' | 'local' | 'live_tab' | 'live_mic';
+  source: 'original' | 'demo' | 'saavn' | 'youtube' | 'audius' | 'itunes' | 'local' | 'live_tab' | 'live_mic';
+  timedLyricsUrl?: string;
   isFullTrack: boolean;
   year?: string;
   playCount?: number;
@@ -111,6 +115,9 @@ export interface CompanionSyncMessage {
   blueprint: VibeBlueprint;
   sculptureForm?: SculptureForm;
   currentTime: number;
+  spotlightCue?: SpotlightCue;
+  demoCues?: boolean;
+  lyricOffset?: number;
   isPlaying: boolean;
   currentLineText: string;
   nextLineText?: string;
@@ -119,6 +126,16 @@ export interface CompanionSyncMessage {
   vocal?: number;
   energy?: number;
   timestamp?: number;
+}
+
+export interface SpotlightCue {
+  index: number;
+  text: string;
+  start: number;
+  end: number;
+  unit: 'word' | 'line';
+  x: number;
+  y: number;
 }
 
 export interface CompanionClearMessage {

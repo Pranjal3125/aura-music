@@ -1,0 +1,50 @@
+name: Verify listening room
+
+on:
+  push:
+    branches:
+      - 'codex/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-listening-room-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Desktop and mobile Chrome
+        id: browser
+        env:
+          AURA_CAPTURE_SCREENSHOTS_DIR: ${{ runner.temp }}/aura-browser
+          AURA_CHROME_DISPLAY: x11
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          test "$(id -u)" -ne 0
+          export CHROME_PATH="$(command -v google-chrome)"
+          "$CHROME_PATH" --version
+          mkdir -p "$AURA_CAPTURE_SCREENSHOTS_DIR"
+          set -o pipefail
+          xvfb-run -a -s '-screen 0 1600x1000x24' npm run test:browser 2>&1 | tee "$AURA_CAPTURE_SCREENSHOTS_DIR/browser.log"
+      - name: Save screenshots and browser diagnostics
+        if: ${{ always() && steps.browser.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: listening-room-chrome
+          path: ${{ runner.temp }}/aura-browser/
+          retention-days: 7
