@@ -268,11 +268,6 @@ export function getCustomSaavnBaseUrl(): string | null {
   return null;
 }
 
-function resolveSaavnBaseUrl(): string | null {
-  // Only query Saavn when a self-hosted custom endpoint is configured (public saavn.sumit.co returns 429).
-  return getCustomSaavnBaseUrl();
-}
-
 export function setCustomSaavnBaseUrl(url: string | null): string | null {
   const normalized = normalizeSaavnBaseUrl(url);
   customSaavnOverride = normalized;
@@ -317,8 +312,7 @@ function isValidSaavnPayload(json: unknown, requireNonEmpty = false): boolean {
   return requireNonEmpty ? list.length > 0 : true;
 }
 
-async function fetchSaavnJson<T>(path: string, timeoutMs = 4200): Promise<T | null> {
-  const baseUrl = resolveSaavnBaseUrl();
+async function fetchSaavnJson<T>(path: string, timeoutMs = 4200, baseUrl = getCustomSaavnBaseUrl()): Promise<T | null> {
   if (!baseUrl) return null;
   const cacheKey = `${baseUrl}${path}`;
   const cached = saavnResponseCache.get(cacheKey);
@@ -435,13 +429,13 @@ function parseSaavnRows(rows: SaavnSongRaw[], allowJunk = false): SongItem[] {
   return cleaned;
 }
 
-export async function fetchSaavnSongs(query: string): Promise<SongItem[]> {
+export async function fetchSaavnSongs(query: string, baseUrl = getCustomSaavnBaseUrl()): Promise<SongItem[]> {
   try {
     const json = await fetchSaavnJson<{
       success?: boolean;
       status?: string;
       data?: { results?: SaavnSongRaw[] };
-    }>(`/search/songs?query=${encodeURIComponent(query)}&limit=12`);
+    }>(`/search/songs?query=${encodeURIComponent(query)}&limit=12`, 4200, baseUrl);
     const rows = json?.data?.results || [];
     const cleaned = parseSaavnRows(rows, allowJunkForQuery(query));
     cleaned.sort((a, b) => scoreTrackRelevance(b, query) - scoreTrackRelevance(a, query));
@@ -720,7 +714,8 @@ export async function upgradeToFullSaavnTrack(song: SongItem): Promise<SongItem 
   const cached = saavnUpgradeCache.get(song.id);
   if (cached) return cached;
   const query = `${cleanTrackTitle(song.title)} ${extractAllSongArtists(song).slice(0, 2).join(' ')}`.trim();
-  const upgraded = matchingFullRecording(song, await fetchSaavnSongs(query));
+  const baseUrl = getCustomSaavnBaseUrl() ?? DEFAULT_SAAVN_BASE_URL;
+  const upgraded = matchingFullRecording(song, await fetchSaavnSongs(query, baseUrl));
   if (upgraded) {
     if (saavnUpgradeCache.size >= 60) saavnUpgradeCache.delete(saavnUpgradeCache.keys().next().value!);
     saavnUpgradeCache.set(song.id, upgraded);
@@ -907,23 +902,25 @@ export async function* fullTrackSources(song: SongItem): AsyncGenerator<SongItem
     return;
   }
   if (song.source === 'live_mic' || song.source === 'live_tab') return;
-  if (song.isFullTrack && song.source !== 'itunes' && song.audioUrl) yield song;
+  if (song.isFullTrack && song.source !== 'itunes' && song.source !== 'youtube' && song.audioUrl) yield song;
   const catalog: SongItem = {
     ...song, source: 'itunes', isFullTrack: false, audioUrl: '',
     fullDuration: song.fullDuration || (song.isFullTrack ? song.duration : undefined),
   };
-  if (song.source !== 'saavn' && getCustomSaavnBaseUrl()) {
+  if (song.source !== 'saavn') {
     const full = await upgradeToFullSaavnTrack(catalog);
-    if (full && full.audioUrl !== song.audioUrl) yield full;
-  }
-  if (song.source !== 'youtube') {
-    const full = await upgradeToFullYoutubeTrack(catalog);
     if (full && full.audioUrl !== song.audioUrl) yield full;
   }
   if (song.source !== 'audius') {
     const query = `${cleanTrackTitle(song.title)} ${song.artist}`.trim();
     const full = matchingFullRecording(catalog, await fetchAudiusSongs(query));
     if (full && full.audioUrl !== song.audioUrl) yield full;
+  }
+  if (song.source === 'youtube' && song.isFullTrack && song.audioUrl) {
+    yield song;
+  } else {
+    const full = await upgradeToFullYoutubeTrack(catalog);
+    if (full) yield full;
   }
 }
 
@@ -985,7 +982,7 @@ async function resolveSingleFeaturedTrack(
   spec: Omit<FeaturedTrackSpec, 'fallbacks'>
 ): Promise<SongItem | null> {
   // Only query Saavn on Home burst when user configured a dedicated custom endpoint;
-  // default public Saavn is reserved for gentle on-demand 1-track full upgrades on Play & Search!
+  // The public endpoint is reserved for an on-demand lookup when a recording is played.
   if (getCustomSaavnBaseUrl()) {
     const saavn = await fetchSaavnSongs(spec.query);
     const verifiedSaavn = saavn.filter((s) => matchesFeaturedSpec(s, spec));

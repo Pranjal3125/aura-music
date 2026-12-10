@@ -81,6 +81,16 @@ function startStaticServer() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const urlPath = (req.url || '/').split('?')[0];
+      if (urlPath === '/youtube-player.html') {
+        const html = readFileSync(path.join(DIST_DIR, 'youtube-player.html'), 'utf8')
+          .replace('https://www.youtube.com/iframe_api', '/mock-youtube-api.js');
+        sendFixtureFile(req, res, Buffer.from(html), MIME_TYPES['.html']);
+        return;
+      }
+      if (urlPath === '/mock-youtube-api.js') {
+        sendFixtureFile(req, res, readFileSync(new URL('./fixtures/youtube-player.js', import.meta.url)), MIME_TYPES['.js']);
+        return;
+      }
       if (urlPath === '/preview.wav') {
         fixtureErrors.push('The catalog player requested a preview');
         res.writeHead(410).end();
@@ -242,6 +252,43 @@ async function capturePage(filename) {
   writeFileSync(path.join(CAPTURE_DIR, filename), Buffer.from(shot.data, 'base64'));
 }
 
+async function checkLyricStage(provider) {
+  const layout = await client.evalExpr(`(() => {
+    const stage = document.querySelector('.stage-workspace');
+    const workspace = stage.getBoundingClientRect();
+    const scene = stage.querySelector('.stage-scene').getBoundingClientRect();
+    return {
+      provider: stage.dataset.provider,
+      video: !!document.querySelector('iframe, #aura-video-source, video'),
+      fits: scene.width >= innerWidth - 1 && scene.height > 200 &&
+        ['left', 'top', 'right', 'bottom'].every(edge => Math.abs(scene[edge] - workspace[edge]) < 1),
+    };
+  })()`);
+  assert.deepEqual(layout, { provider, video: false, fits: true });
+}
+
+async function openSourcePlayer() {
+  await client.waitUntil("document.querySelector('.stage-source-actions button')?.textContent === 'Open YouTube player'", 'source player choice');
+  const position = await client.evalExpr(`(() => {
+    const rect = document.querySelector('.stage-source-actions button').getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await client.send('Input.dispatchMouseEvent', { type, ...position, button: 'left', clickCount: 1 });
+  }
+  await client.waitUntil("document.querySelector('.stage-workspace')?.dataset.provider === 'youtube' && !document.querySelector('.stage-visual').hidden", 'external player starts the full recording');
+  await client.send('Page.bringToFront');
+}
+
+async function seekCatalog(seconds) {
+  await client.evalExpr(`(() => {
+    const bar = document.querySelector('[data-aura-seekbar]');
+    const r = bar.getBoundingClientRect();
+    const fraction = ${seconds} / Number(bar.querySelector('input').max);
+    bar.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: r.left + r.width * fraction }));
+  })()`);
+}
+
 try {
   console.log('Starting isolated Chromium playback and layout checks');
   const pageTarget = await waitForPage(userDataDir, chrome, () => launchError);
@@ -390,48 +437,12 @@ try {
               artistName: 'Sean Paul & Dua Lipa',
               duration: 221,
               syncedLyrics:
-                '[00:00.20] Feel your eyes they all over me\n[00:01.80] Don\'t be shy take control of me\n[00:03.60] Get the vibe it\'s gonna be lit tonight\n[00:50.00] No lie we are shining bright tonight\n[00:53.00] No lie we are shining bright tonight',
+                '[00:00.20] Feel your eyes they all over me\n[00:01.80] Don\'t be shy take control of me\n[00:03.60] Get the vibe it\'s gonna be lit tonight\n[00:50.00]<00:50.00>No <00:51.25>lie <00:52.10>we are shining bright tonight\n[00:53.00] No lie we are shining bright tonight',
             });
           }
         } else {
           await respondJson([]);
         }
-      } else if (url.includes('youtube.com/iframe_api')) {
-        const mockYtJs = `
-          window.YT = {
-            PlayerState: { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 },
-            Player: function(el, opts) {
-              var durations = { jOF8gqpoPgs: 222, '3_g2un5M350': 231, NJAv_7lHUIU: 269, fsiPzT50ZiM: 262 };
-              var length = durations[opts.videoId] || 230;
-              var audio = new Audio('${baseUrl}mock-audio.wav?duration=' + length);
-              var state = -1;
-              var self = this;
-              audio.addEventListener('play', function() { state = 1; opts.events && opts.events.onStateChange && opts.events.onStateChange({ data: 1, target: self }); });
-              audio.addEventListener('pause', function() { if (!audio.ended) { state = 2; opts.events && opts.events.onStateChange && opts.events.onStateChange({ data: 2, target: self }); } });
-              audio.addEventListener('ended', function() { state = 0; opts.events && opts.events.onStateChange && opts.events.onStateChange({ data: 0, target: self }); });
-              this.loadVideoById = function(id) { length = durations[id.videoId || id] || 230; audio.src = '${baseUrl}mock-audio.wav?duration=' + length; audio.play().catch(function(){}); };
-              this.playVideo = function() { audio.play().catch(function(){}); };
-              this.pauseVideo = function() { audio.pause(); };
-              this.stopVideo = function() { audio.pause(); audio.currentTime = 0; };
-              this.seekTo = function(s) { audio.currentTime = s; };
-              this.setVolume = function(v) { audio.volume = Math.max(0, Math.min(1, v / 100)); };
-              this.mute = function() { audio.muted = true; };
-              this.unMute = function() { audio.muted = false; };
-              this.getCurrentTime = function() { return audio.currentTime || 0; };
-              this.getDuration = function() { return Number.isFinite(audio.duration) ? audio.duration : 0; };
-              this.getPlayerState = function() { return state; };
-              this.destroy = function() { audio.pause(); audio.removeAttribute('src'); audio.load(); };
-              setTimeout(function() { opts.events && opts.events.onReady && opts.events.onReady({ target: self }); }, 15);
-            }
-          };
-          if (typeof window.onYouTubeIframeAPIReady === 'function') window.onYouTubeIframeAPIReady();
-        `;
-        await client.send('Fetch.fulfillRequest', {
-          requestId,
-          responseCode: 200,
-          responseHeaders: [{ name: 'Content-Type', value: 'application/javascript' }],
-          body: Buffer.from(mockYtJs).toString('base64'),
-        });
       } else if (url.includes('api.piped.private.coffee')) {
         await respondJson({ items: [] });
       } else if (url.includes('saavn.sumit.co')) {
@@ -455,6 +466,12 @@ try {
               ],
             },
           });
+        } else if (q.includes('kesariya')) {
+          await respondJson({ success: true, data: { results: [{
+            id: 'sv-kesariya', name: 'Kesariya', duration: 268,
+            artists: { primary: [{ name: 'Pritam' }, { name: 'Arijit Singh' }] },
+            downloadUrl: [{ quality: '320kbps', url: `${baseUrl}mock-audio.wav?duration=269` }],
+          }] } });
         } else {
           await respondJson({ success: true, data: { results: [] } });
         }
@@ -759,7 +776,14 @@ try {
     })()
   `);
   assert.equal(clickedSong, true, 'Could not find featured song card button to click');
+  const playerTargets = async () => (await client.send('Target.getTargets')).targetInfos
+    .filter(target => target.type === 'page' && target.url === baseUrl + 'youtube-player.html');
+  await client.waitUntil("!!document.querySelector('button[aria-label=\"Open YouTube player\"]')", 'audio-only providers exhausted');
+  assert.equal((await playerTargets()).length, 0, 'The source window is opt-in');
+  await openSourcePlayer();
+  assert.equal((await playerTargets()).length, 1);
   await client.waitUntil("Number(document.querySelector('[aria-label=\"Seek playback\"]')?.max) > 30 && !document.querySelector('.stage-visual')?.hidden", 'first full catalog track');
+  await checkLyricStage('youtube');
 
   const onPlayingStage = await client.evalExpr(`Boolean(document.querySelector('button[title*="Lyrics Timeline"]'))`);
   assert.equal(onPlayingStage, true, 'Expected Playing Stage dock to be mounted');
@@ -771,6 +795,20 @@ try {
     `Expected visible lyrics or upcoming preview, got: ${playingBody}`
   );
   await capturePage('stage-catalog-desktop.png');
+  await client.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 640, deviceScaleFactor: 1, mobile: true });
+  await checkLyricStage('youtube');
+  await capturePage('stage-catalog-mobile.png');
+  await client.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
+  await client.evalExpr(`
+    document.querySelector('.stage-worlds summary').click();
+    Array.from(document.querySelectorAll('.stage-worlds button')).find(b => b.textContent.trim() === 'Sculpture').click();
+    document.querySelector('button[aria-label="Pause"]').click();
+  `);
+  await client.waitUntil("document.querySelector('button[aria-label=\"Play\"]')", 'pause external playback from AURA');
+  await seekCatalog(50.5);
+  await client.waitUntil("document.querySelector('[data-current-word]')?.textContent === 'No'", 'highlight the word at the seek position');
+  await client.evalExpr(`document.querySelector('button[aria-label="Play"]').click()`);
+  await client.waitUntil("document.querySelector('[data-current-word]')?.textContent === 'lie'", 'advance on the external player word boundary');
 
   // 4. Switch visual worlds (Fisheye, Constellation, Cyber) and verify Cyber preserves the EXACT canvas DOM node across auto-advance rollover!
   for (const worldLabel of ['Fisheye', 'Constellation', 'Cyber']) {
@@ -815,6 +853,12 @@ try {
   `);
   assert.equal(afterRolloverCheck.sameCanvas, true, 'Exact stage canvas node must remain mounted after Next in Cyber');
   assert.equal(afterRolloverCheck.cyberActive, true, 'Cyber must NOT revert to Apple UI after Next');
+  assert.equal((await playerTargets()).length, 1, 'Consecutive YouTube tracks reuse the open player');
+  await seekCatalog(60);
+  await client.waitUntil("Number(document.querySelector('[aria-label=\"Seek playback\"]').value) >= 59", 'seek a minute into the recording');
+  await client.send('Target.closeTarget', { targetId: (await playerTargets())[0].targetId });
+  await openSourcePlayer();
+  await client.waitUntil("Number(document.querySelector('[aria-label=\"Seek playback\"]').value) >= 59", 'reopen at the previous playhead');
 
   // Also test genuine HTMLAudioElement 'ended' auto-advance rollover onto Kesariya (3rd featured song) via seek near end of mock-audio.wav!
   await client.evalExpr(`
@@ -844,6 +888,8 @@ try {
     await client.evalExpr(`document.querySelector('.stage-source-tag')?.textContent === 'Full' && +document.querySelector('[aria-label="Seek playback"]').max === 269`),
     'Kesariya must use the full recording and its measured duration'
   );
+  await checkLyricStage('saavn');
+  assert.equal((await playerTargets()).length, 0, 'Native playback closes the external player');
   assert.equal(
     requestedUrls.some((u) => u.includes('lrclib.net/api/get') && u.toLowerCase().includes('kesariya')),
     false,
@@ -924,13 +970,7 @@ try {
   `);
   assert.equal(mobileStageTopCheck.inViewport, true, `Mobile Playing Stage Studio button clipped off-screen: ${JSON.stringify(mobileStageTopCheck)}`);
   assert.equal(mobileStageTopCheck.clickable, true, `Mobile Playing Stage Studio button not clickable: ${JSON.stringify(mobileStageTopCheck)}`);
-  const playerTile = await client.evalExpr(`(() => {
-    const rect = document.querySelector('[data-aura-yt-host]')?.getBoundingClientRect();
-    const scene = document.querySelector('.stage-scene')?.getBoundingClientRect();
-    return rect && scene ? { width: rect.width, height: rect.height, bottom: rect.bottom, sceneTop: scene.top } : null;
-  })()`);
-  assert.ok(playerTile && playerTile.width >= 200 && playerTile.height >= 200 && playerTile.sceneTop >= playerTile.bottom - 1,
-    'The official-player area and lyric stage must both have space on mobile: ' + JSON.stringify(playerTile));
+  await checkLyricStage('saavn');
   await capturePage('stage-mobile.png');
   await client.send('Emulation.clearDeviceMetricsOverride');
   await delay(200);

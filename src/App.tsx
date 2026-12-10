@@ -60,7 +60,7 @@ import {
 import { loadUserSettings, saveUserSettings, type EqBands } from './services/settingsStorage';
 import { computeLyricCursor, type LyricPhase } from './services/lyricSync';
 import { getSpotlightCue, getStageCues } from './engine/wordSpotlight';
-import { LightAudioEngine } from './engine/lightAudioEngine';
+import { LightAudioEngine, YoutubePlayerClosed } from './engine/lightAudioEngine';
 import { directSongAutonomously, directSongWithGemini, presetToBlueprint } from './engine/vibeBrain';
 import { ListeningRoom } from './components/ListeningRoom';
 import { SIGNAL_PALETTE, type SculptureForm } from './components/SignalSculpture';
@@ -188,7 +188,7 @@ const AuraStage: React.FC = () => {
   });
 
   const [isPlaying, setIsPlaying] = useState(false);
-  const [playbackStatus, setPlaybackStatus] = useState<'loading' | 'ready' | 'unavailable'>('ready');
+  const [playbackStatus, setPlaybackStatus] = useState<'loading' | 'needs-player' | 'ready' | 'unavailable'>('ready');
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState<number>(() => initialPrefs.volume ?? 0.85);
   const [muted, setMuted] = useState<boolean>(() => initialPrefs.muted ?? false);
@@ -463,6 +463,7 @@ const AuraStage: React.FC = () => {
     ++lyricRequestRef.current;
     activeSongIdRef.current = null;
     audioRef.current?.stop();
+    audioRef.current?.closeYoutubeWindow();
     setActiveSong(null);
     setLyricsLoading(false);
     setIsDirecting(false);
@@ -529,18 +530,20 @@ const AuraStage: React.FC = () => {
       const originalScore = song.source === 'original' ? fetchSyncedLyricsDetailed(song)
         .catch((): LyricsFetchResult => ({ lines: [], matchSource: 'none' })) : null;
       const sources = fullTrackSources(song);
-      const nextSource = async (resumeAt = 0, resumePlaying = true): Promise<SongItem | null> => {
+      const nextSource = async (resumeAt = 0, resumePlaying = true, retry?: SongItem): Promise<SongItem | null> => {
         engine.onStreamError = undefined;
         setPlaybackStatus('loading');
         while (current()) {
-          const { value: candidate, done } = await sources.next();
-          if (done || !current()) break;
+          const candidate: SongItem | undefined = retry ?? (await sources.next()).value;
+          retry = undefined;
+          if (!candidate || !current()) break;
           try {
             const remote = candidate.source !== 'local' && candidate.source !== 'demo';
             const originalLength = song.fullDuration || (song.isFullTrack ? song.duration : 0);
             await engine.loadAndPlay(candidate.audioUrl, remote ? originalLength || candidate.duration : undefined);
           } catch (error) {
             if (!current()) return null;
+            if (error instanceof YoutubePlayerClosed) { retry = candidate; continue; }
             if (!(error instanceof DOMException && error.name === 'NotAllowedError')) {
               engine.stop();
               continue;
@@ -548,11 +551,12 @@ const AuraStage: React.FC = () => {
             showToast('Press Play to start this track.');
           }
           if (!current()) return null;
-          engine.onStreamError = (url, elapsed) => {
+          if (candidate.source !== 'youtube') engine.closeYoutubeWindow();
+          engine.onStreamError = (url, elapsed, reason) => {
             if (!current() || url !== candidate.audioUrl) return;
             const previouslyPlaying = rafStateRef.current.isPlaying;
             engine.stop();
-            void nextSource(elapsed, previouslyPlaying);
+            void nextSource(elapsed, previouslyPlaying, reason === 'player-closed' ? candidate : undefined);
           };
           if (resumeAt > 0) engine.seek(resumeAt);
           if (!resumePlaying) engine.pause();
@@ -566,6 +570,7 @@ const AuraStage: React.FC = () => {
         }
         if (current()) {
           engine.stop();
+          engine.closeYoutubeWindow();
           setPlaybackStatus('unavailable');
           setLyricsLoading(false);
         }
@@ -684,12 +689,15 @@ const AuraStage: React.FC = () => {
 
   const handleTogglePlayback = useCallback(() => {
     if (!activeSong || playbackStatus === 'loading') return;
-    if (playbackStatus === 'unavailable') void playSong(activeSong, rafStateRef.current.queue);
+    if (playbackStatus === 'needs-player') {
+      if (audioRef.current?.openYoutubeWindow()) setPlaybackStatus('loading');
+      else showToast('Allow pop-ups for AURA, then open the player again.');
+    } else if (playbackStatus === 'unavailable') void playSong(activeSong, rafStateRef.current.queue);
     else if (activeSong.source === 'live_mic' || activeSong.source === 'live_tab') {
       // Stopping capture releases the device and returns to source selection.
       handleGoHome();
     } else audioRef.current?.togglePlay();
-  }, [activeSong, playbackStatus, playSong, handleGoHome]);
+  }, [activeSong, playbackStatus, playSong, handleGoHome, showToast]);
   const togglePlaybackRef = useRef(handleTogglePlayback);
   togglePlaybackRef.current = handleTogglePlayback;
 
@@ -833,6 +841,8 @@ const AuraStage: React.FC = () => {
       eq: bootPrefs.eqBands,
     });
     audioRef.current = engine;
+    engine.onYoutubeWindowNeeded = () => setPlaybackStatus('needs-player');
+    window.addEventListener('pagehide', engine.closeYoutubeWindow);
     engine.onPlayStateChange = (playing) => setIsPlaying(playing);
     engine.onCaptureEnded = handleGoHome;
     engine.onDurationChange = (dur) => setDuration(dur);
@@ -1188,6 +1198,7 @@ const AuraStage: React.FC = () => {
       wakeStageClock.current = null;
       channel?.close();
       channelRef.current = null;
+      window.removeEventListener('pagehide', engine.closeYoutubeWindow);
       engine.dispose();
     };
   }, []);
@@ -1871,9 +1882,10 @@ const AuraStage: React.FC = () => {
                 onError={event => { event.currentTarget.hidden = true; }} />}
             </div>
             <h1>{activeSong.title}</h1>
-            <p>{playbackStatus === 'loading' ? 'Finding the full track…' : 'Full track unavailable'}</p>
-            {playbackStatus === 'unavailable' && <div className="stage-source-actions">
-              <button onClick={handleTogglePlayback}>Try again</button>
+            <p>{playbackStatus === 'needs-player' ? 'Play this recording in a separate YouTube player. Follow the lyrics here.'
+              : playbackStatus === 'loading' ? 'Finding the full track…' : 'Full track unavailable'}</p>
+            {playbackStatus !== 'loading' && <div className="stage-source-actions">
+              <button onClick={handleTogglePlayback}>{playbackStatus === 'needs-player' ? 'Open YouTube player' : 'Try again'}</button>
               <label><Upload size={15} /> Open audio file<input className="sr-only" type="file" accept="audio/*"
                 onChange={event => { const file = event.target.files?.[0]; if (file) handleLocalFile(file); event.target.value = ''; }} /></label>
             </div>}
@@ -1884,7 +1896,6 @@ const AuraStage: React.FC = () => {
             audioPulseRef={audioPulseRef}
           />
           </div>
-          <div id="aura-video-source" aria-label="YouTube video player" />
           </section>
 
           <footer className="stage-transport" aria-label="Playback controls" data-chrome={chromeVisible && !pureCinema}
@@ -1905,7 +1916,7 @@ const AuraStage: React.FC = () => {
               <div className="stage-playback">
                 <button type="button" title="Previous" aria-label="Previous" onClick={() => void playAdjacent(-1)}><SkipBack /></button>
                 <button type="button" className="stage-play" title="Play / Pause (Space)"
-                  aria-label={playbackStatus === 'unavailable' ? 'Retry full track' : activeSong.source.startsWith('live_') ? 'Stop live input' : isPlaying ? 'Pause' : 'Play'}
+                  aria-label={playbackStatus === 'needs-player' ? 'Open YouTube player' : playbackStatus === 'unavailable' ? 'Retry full track' : activeSong.source.startsWith('live_') ? 'Stop live input' : isPlaying ? 'Pause' : 'Play'}
                   disabled={playbackStatus === 'loading'} onClick={handleTogglePlayback}>
                   {playbackStatus === 'loading' ? <Loader2 className="animate-spin" /> : isPlaying ? <Pause /> : <Play />}
                 </button>

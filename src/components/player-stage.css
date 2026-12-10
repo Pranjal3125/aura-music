@@ -170,23 +170,6 @@
   .stage-visual > .relative.w-full.h-full { justify-content: safe center; overflow-y: auto; overscroll-behavior: contain; }
   .stage-fisheye { flex: none; }
 }
-#aura-video-source { display: none; min-width: 0; }
-.stage-workspace:has(#aura-video-source > .aura-youtube-host) {
-  grid-template-columns: minmax(0, 1fr) clamp(245px, 31%, 510px);
-  column-gap: clamp(10px, 2vw, 28px);
-  padding-right: clamp(14px, 3vw, 54px);
-}
-#aura-video-source:has(> .aura-youtube-host) {
-  display: block;
-  position: relative;
-  align-self: center;
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  min-height: 200px;
-  background: #0b0a0e;
-  outline: 1px solid #ffffff26;
-}
-#aura-video-source > .aura-youtube-host, #aura-video-source iframe { display: block; width: 100%; height: 100%; min-height: 200px; }
 .stage-source-state {
   height: 100%;
   display: flex;
@@ -315,13 +298,6 @@
   .stage-head > .relative > .oled-surface { position: fixed; left: 10px; right: 10px; top: 52px; }
   .stage-worlds .stage-disclosure-panel { right: -41px; width: min(302px, calc(100vw - 24px)); }
   .stage-workspace { top: max(60px, calc(env(safe-area-inset-top) + 55px)); bottom: max(104px, calc(env(safe-area-inset-bottom) + 97px)); }
-  .stage-workspace:has(#aura-video-source > .aura-youtube-host) {
-    padding: 0 10px; grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 200px minmax(175px,1fr); gap: 4px;
-    overflow-y: auto; overscroll-behavior: contain;
-  }
-  #aura-video-source:has(> .aura-youtube-host) { grid-row: 1; width: min(100%, 356px); height: 200px; margin: auto; }
-  .stage-workspace:has(#aura-video-source > .aura-youtube-host) .stage-scene { grid-row: 2; }
   .stage-scene .stage-sculpture-art { height: min(48vh, 58%); min-height: 56px; }
   .stage-transport, .stage-companion-bar { inset-inline: 8px; bottom: max(8px, env(safe-area-inset-bottom)); padding: 8px 10px 3px; border-radius: 12px; }
   .stage-controls { grid-template-columns: minmax(0,1fr) auto auto; gap: 3px; }

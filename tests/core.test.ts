@@ -1345,22 +1345,28 @@ test('getKnownYoutubeFullTrack, upgradeToFullYoutubeTrack, and LightAudioEngine 
   const prevWin = (globalThis as Record<string, unknown>).window;
   const prevDoc = (globalThis as Record<string, unknown>).document;
   (globalThis as Record<string, unknown>).Audio = StubAudio;
+  const playerDocument = {
+    getElementById: (name: string) => name === 'youtube-player' ? { appendChild() {} } : null,
+    createElement: () => ({ appendChild() {}, remove() {} }),
+  };
+  const playerWindow = Object.assign(new EventTarget(), {
+    document: playerDocument, YT: { Player: MockYtPlayer }, closed: false,
+    close() { this.closed = true; },
+  });
+  let popupBlocked = true;
+  let popupOpens = 0;
   (globalThis as Record<string, unknown>).window = {
     location: { origin: 'https://pranjal3125.github.io' },
     setTimeout,
     clearTimeout,
-    YT: { Player: MockYtPlayer },
+    open(url: string) {
+      popupOpens++;
+      assert.equal(url, 'https://pranjal3125.github.io/aura-music/youtube-player.html');
+      return popupBlocked ? null : playerWindow;
+    },
   };
   (globalThis as Record<string, unknown>).document = {
-    getElementById: (name: string) => name === 'aura-video-source' ? { appendChild() {} } : null,
-    createElement: () => ({
-      style: {},
-      setAttribute() {},
-      appendChild() {},
-      remove() {},
-      firstElementChild: {},
-    }),
-    body: { appendChild() {} },
+    baseURI: 'https://pranjal3125.github.io/aura-music/?v=2#starboy-noir',
   };
 
   try {
@@ -1369,7 +1375,18 @@ test('getKnownYoutubeFullTrack, upgradeToFullYoutubeTrack, and LightAudioEngine 
     engine.onEnded = () => {
       endedFired = true;
     };
+    let windowRequests = 0;
+    engine.onYoutubeWindowNeeded = () => { windowRequests++; };
+    const cancelled = engine.loadAndPlay('youtube://jOF8gqpoPgs', 221);
+    engine.stop();
+    await assert.rejects(cancelled, { name: 'AbortError' });
+    assert.equal(engine.openYoutubeWindow(), false, 'A cancelled selection cannot open a player');
     const starting = engine.loadAndPlay('youtube://jOF8gqpoPgs', 221);
+    assert.equal(windowRequests, 2);
+    assert.equal(popupOpens, 0, 'Selecting a recording must never launch a window automatically');
+    assert.equal(engine.openYoutubeWindow(), false);
+    popupBlocked = false;
+    assert.equal(engine.openYoutubeWindow(), true);
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(engine.isPlaying(), false, 'The first PLAYING event can precede iframe metadata');
     assert.equal(mockYtMuted, true, 'Unverified iframe audio must stay muted');
@@ -1405,6 +1422,7 @@ test('getKnownYoutubeFullTrack, upgradeToFullYoutubeTrack, and LightAudioEngine 
     assert.equal(engine.isPlaying(), false);
     engine.dispose();
     assert.equal(mockYtDestroyed, true);
+    assert.equal(playerWindow.closed, true);
   } finally {
     (globalThis as Record<string, unknown>).Audio = prevAudio;
     (globalThis as Record<string, unknown>).window = prevWin;
@@ -1437,8 +1455,8 @@ test('catalog results exclude preview media and fail over only to a matching ful
     assert.equal(catalog[0].duration, 230);
     const candidates: SongItem[] = [];
     for await (const track of fullTrackSources(catalog[0])) candidates.push(track);
-    assert.deepEqual(candidates.map(track => track.source), ['youtube', 'audius']);
-    assert.ok(candidates[1].audioUrl.includes('/studio/stream'));
+    assert.deepEqual(candidates.map(track => track.source), ['audius', 'youtube']);
+    assert.ok(candidates[0].audioUrl.includes('/studio/stream'));
     assert.ok(candidates.every(track => track.isFullTrack && track.id === catalog[0].id));
     assert.equal((await fullTrackSources(catalog[1]).next()).done, true);
   } finally {

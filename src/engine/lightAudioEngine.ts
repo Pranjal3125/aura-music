@@ -64,60 +64,36 @@ interface YtApiGlobal {
   };
 }
 
-let ytApiLoadPromise: Promise<YtApiGlobal> | null = null;
+type YoutubeWindow = Window & { YT?: YtApiGlobal };
 
-function loadYouTubeIframeApi(): Promise<YtApiGlobal> {
-  if (typeof window === 'undefined' || typeof document === 'undefined') {
-    return Promise.reject(new Error('YouTube IFrame API requires a browser DOM'));
-  }
-  const win = window as unknown as { YT?: YtApiGlobal; onYouTubeIframeAPIReady?: () => void };
-  if (win.YT?.Player) {
-    return Promise.resolve(win.YT);
-  }
-  if (ytApiLoadPromise) return ytApiLoadPromise;
+export class YoutubePlayerClosed extends Error {}
 
-  ytApiLoadPromise = new Promise<YtApiGlobal>((resolve, reject) => {
-    let settled = false;
-    let script: HTMLScriptElement | undefined;
-    const prevReady = win.onYouTubeIframeAPIReady;
-    const finish = (err?: Error) => {
-      if (settled) return;
-      settled = true;
+function waitForYoutubePlayer(win: YoutubeWindow, signal: AbortSignal): Promise<{ api: YtApiGlobal; slot: HTMLElement }> {
+  return new Promise((resolve, reject) => {
+    const deadline = performance.now() + 8500;
+    let timer: number;
+    const cleanup = () => {
       window.clearTimeout(timer);
-      if (win.onYouTubeIframeAPIReady === ready) win.onYouTubeIframeAPIReady = prevReady;
-      if (err || !win.YT?.Player) {
-        script?.remove();
-        ytApiLoadPromise = null;
-        reject(err || new Error('YouTube IFrame API missing YT.Player'));
-      } else {
-        resolve(win.YT);
-      }
+      signal.removeEventListener('abort', cancel);
     };
-
-    const timer = window.setTimeout(() => finish(new Error('YouTube IFrame API timeout')), 8500);
-    const ready = () => {
+    const cancel = () => { cleanup(); reject(new DOMException('Track changed', 'AbortError')); };
+    const closed = () => { cleanup(); reject(new YoutubePlayerClosed()); };
+    const check = () => {
+      if (signal.aborted) { cancel(); return; }
+      if (win.closed) { closed(); return; }
       try {
-        prevReady?.();
+        const slot = win.document.getElementById('youtube-player');
+        if (slot && win.YT?.Player) { cleanup(); resolve({ api: win.YT, slot }); return; }
       } catch {
-        // ignore
+        closed(); // The source tab navigated to another origin.
+        return;
       }
-      finish();
+      if (performance.now() >= deadline) { cleanup(); reject(new Error('YouTube player did not load')); return; }
+      timer = window.setTimeout(check, 100);
     };
-    win.onYouTubeIframeAPIReady = ready;
-
-    const existing = document.querySelector('script[src*="youtube.com/iframe_api"]') as HTMLScriptElement | null;
-    if (!existing) {
-      script = document.createElement('script');
-      script.src = 'https://www.youtube.com/iframe_api';
-      script.async = true;
-      script.onerror = () => finish(new Error('Failed to load YouTube IFrame API'));
-      (document.head || document.documentElement).appendChild(script);
-    } else if (win.YT?.Player) {
-      finish();
-    }
+    signal.addEventListener('abort', cancel, { once: true });
+    check();
   });
-
-  return ytApiLoadPromise;
 }
 
 export function extractYoutubeVideoId(url: string): string | null {
@@ -126,32 +102,13 @@ export function extractYoutubeVideoId(url: string): string | null {
   return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
 }
 
-function waitForVideoSlot(signal: AbortSignal): Promise<HTMLElement> {
-  const existing = document.getElementById('aura-video-source');
-  if (existing) return Promise.resolve(existing);
-  return new Promise((resolve, reject) => {
-    const stop = () => {
-      observer.disconnect();
-      clearTimeout(timer);
-      signal.removeEventListener('abort', cancel);
-    };
-    const cancel = () => { stop(); reject(new DOMException('Track changed', 'AbortError')); };
-    const observer = new MutationObserver(() => {
-      const slot = document.getElementById('aura-video-source');
-      if (slot) { stop(); resolve(slot); }
-    });
-    const timer = setTimeout(() => { stop(); reject(new Error('The video player is unavailable.')); }, 1500);
-    if (signal.aborted) { cancel(); return; }
-    observer.observe(document.body, { childList: true, subtree: true });
-    signal.addEventListener('abort', cancel, { once: true });
-  });
-}
-
 export class LightAudioEngine {
   private primaryAudio: HTMLAudioElement;
   private fallbackAudio: HTMLAudioElement;
   private usingFallback = false;
   private usingYoutube = false;
+  private ytWindow: YoutubeWindow | null = null;
+  private acceptYoutubeWindow?: (win: YoutubeWindow) => void;
   private ytHostEl: HTMLDivElement | null = null;
   private ytPlayer: YtPlayerLike | null = null;
   private ytReady = false;
@@ -219,7 +176,8 @@ export class LightAudioEngine {
   public onEnded?: () => void;
   public onPlayStateChange?: (playing: boolean) => void;
   public onDurationChange?: (duration: number) => void;
-  public onStreamError?: (url: string, elapsed: number) => void;
+  public onStreamError?: (url: string, elapsed: number, reason?: 'player-closed') => void;
+  public onYoutubeWindowNeeded?: () => void;
   public onCaptureEnded?: () => void;
 
   constructor(initial?: { volume?: number; eq?: { bass: number; mid: number; treble: number } }) {
@@ -521,7 +479,7 @@ export class LightAudioEngine {
     }
   }
 
-  private handleYoutubeError(code: number): void {
+  private handleYoutubeError(code: number | 'player-closed'): void {
     if (!this.usingYoutube || this.ytLoadSeq !== this.loadSeq) return;
     this.ytPlaying = false;
     const rej = this.ytPendingReject;
@@ -529,8 +487,45 @@ export class LightAudioEngine {
     const url = this.sourceUrl;
     const elapsed = this.getCurrentTime();
     this.stop();
-    if (rej) rej(new Error(`YouTube embed playback error (${code})`));
-    else this.onStreamError?.(url, elapsed);
+    if (rej) rej(code === 'player-closed' ? new YoutubePlayerClosed() : new Error(`YouTube embed playback error (${code})`));
+    else this.onStreamError?.(url, elapsed, code === 'player-closed' ? code : undefined);
+  }
+
+  public openYoutubeWindow(): boolean {
+    if (!this.acceptYoutubeWindow) return false;
+    const url = new URL('youtube-player.html', document.baseURI);
+    let win: Window | null;
+    try { win = window.open(url.href, '_blank', 'popup,width=720,height=455'); }
+    catch { return false; }
+    if (!win) return false;
+    this.ytWindow = win;
+    this.acceptYoutubeWindow(win);
+    return true;
+  }
+
+  public closeYoutubeWindow = (): void => {
+    const win = this.ytWindow;
+    this.ytWindow = null;
+    win?.close();
+  };
+
+  private requestYoutubeWindow(signal: AbortSignal): Promise<YoutubeWindow> {
+    if (this.ytWindow && !this.ytWindow.closed) return Promise.resolve(this.ytWindow);
+    return new Promise((resolve, reject) => {
+      const cancel = () => {
+        this.acceptYoutubeWindow = undefined;
+        reject(new DOMException('Track changed', 'AbortError'));
+      };
+      if (signal.aborted) { cancel(); return; }
+      if (!this.onYoutubeWindowNeeded) { reject(new Error('Open a YouTube player to play this track')); return; }
+      signal.addEventListener('abort', cancel, { once: true });
+      this.acceptYoutubeWindow = win => {
+        signal.removeEventListener('abort', cancel);
+        this.acceptYoutubeWindow = undefined;
+        resolve(win);
+      };
+      this.onYoutubeWindowNeeded();
+    });
   }
 
   private async loadAndPlayYoutube(videoId: string, seq: number): Promise<void> {
@@ -541,10 +536,19 @@ export class LightAudioEngine {
     this.ytLastPollSec = 0;
     this.ytLastPollMs = performance.now();
 
-    const YT = await loadYouTubeIframeApi();
+    const signal = this.loadController.signal;
+    const win = await this.requestYoutubeWindow(signal);
     if (seq !== this.loadSeq) return;
-    const slot = await waitForVideoSlot(this.loadController.signal);
+    const { api: YT, slot } = await waitForYoutubePlayer(win, signal).catch(error => {
+      if (error instanceof YoutubePlayerClosed && this.ytWindow === win) this.ytWindow = null;
+      throw error;
+    });
     if (seq !== this.loadSeq) return;
+    win.addEventListener('pagehide', () => {
+      if (this.ytWindow !== win || seq !== this.loadSeq) return;
+      this.ytWindow = null;
+      this.handleYoutubeError('player-closed');
+    }, { once: true, signal });
 
     return new Promise<void>((resolve, reject) => {
       this.clearYoutubePending();
@@ -571,10 +575,8 @@ export class LightAudioEngine {
         rej?.(new Error('YouTube playback start timed out'));
       }, 6500);
 
-      const host = document.createElement('div');
-      host.className = 'aura-youtube-host';
-      host.setAttribute('data-aura-yt-host', 'true');
-      const mountTarget = document.createElement('div');
+      const host = win.document.createElement('div');
+      const mountTarget = win.document.createElement('div');
       host.appendChild(mountTarget);
       slot.appendChild(host);
       this.ytHostEl = host;
@@ -733,6 +735,7 @@ export class LightAudioEngine {
     }
     // Keep the current song and lyric clock intact until the selected input is usable.
     this.stop();
+    this.closeYoutubeWindow();
     this.activeStream = audioOnly;
     this.liveMode = kind;
     this.liveStartMs = performance.now();
@@ -1124,6 +1127,7 @@ export class LightAudioEngine {
   public dispose(): void {
     this.onStreamError = undefined;
     this.stop();
+    this.closeYoutubeWindow();
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;
