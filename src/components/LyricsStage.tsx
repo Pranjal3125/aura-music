@@ -52,7 +52,7 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
   lyrics: sourceLyrics,
   lyricsLoading,
   activeLineIdx,
-  activeWordIdx: wordIndex,
+  activeWordIdx,
   upcomingLineIdx,
   secondsUntilNext,
   phase,
@@ -67,7 +67,6 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
   const { primary, secondary, accent } = blueprint.palette;
   const style = blueprint.lyricStyle;
   const lyrics = getStageCues(sourceLyrics, song.source, style);
-  const activeWordIdx = wordIndex >= 0 && lyrics[activeLineIdx]?.wordTiming === 'estimated' ? 0 : wordIndex;
 
   const isDomReactiveWorld =
     style === 'kinetic' || style === 'liquid' || style === 'editorial' || style === 'codestyle';
@@ -149,7 +148,8 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
           <span className="sculpture-credit"><i style={{ backgroundColor: primary }} />{line ? song.title : song.artist}</span>
           {currentLine ? (
             <p key={currentLine.start} className="sculpture-line">{currentLine.words.map((word, i) => (
-              <span key={i} style={{ color: i === activeWordIdx ? primary : undefined }} className={i > activeWordIdx ? 'unsung' : ''}>{word.text}{' '}</span>
+              <React.Fragment key={i}><span className={i > activeWordIdx ? 'unsung' : undefined}
+                data-current-word={i === activeWordIdx || undefined}>{word.text}</span>{' '}</React.Fragment>
             ))}</p>
           ) : <p className="sculpture-line">{upcomingLine?.text || song.title}</p>}
           {line && !currentLine && secondsUntilNext > 0 && <small>Vocals in {fmtCountdown(secondsUntilNext)}</small>}
@@ -191,8 +191,7 @@ export const LyricsStage: React.FC<LyricsStageProps> = React.memo(({
   const showCanvasBg = isCanvasWorld && !showLiveOnlyCard;
 
   return (
-    <div data-line-cue={currentLine?.wordTiming === 'estimated' || undefined}
-      className={`relative z-10 w-full h-full flex flex-col items-center justify-center select-none ${
+    <div className={`relative z-10 w-full h-full flex flex-col items-center justify-center select-none ${
         !hasLyrics ? 'px-6 text-center' : 'px-6 sm:px-12 pt-14 pb-28'
       }`}
     >

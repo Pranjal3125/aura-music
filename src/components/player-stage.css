@@ -121,8 +121,12 @@
 .stage-scene canvas[data-aura-spectrum-canvas] { max-width: 90%; }
 .stage-scene .sculpture-credit { color: #b8b0c4; }
 .stage-fisheye > .aspect-square { width: min(82cqw,68cqh,405px); }
-.stage-visual [data-line-cue] .kinetic-hero { width: 100%; }
-.stage-visual [data-line-cue] .kinetic-hero > span { max-width: 100%; overflow-wrap: anywhere; text-wrap: balance; font-size: clamp(24px,min(7cqw,13cqh),70px); }
+.sculpture-line > span { display: inline-block; transition: transform 90ms ease-out; }
+.sculpture-line > [data-current-word] { color: color-mix(in srgb, var(--aura-primary), white 25%); transform: translateY(-.04em) scale(1.04); }
+@media (prefers-reduced-motion: reduce) {
+  .sculpture-line > span { transition: none; }
+  .sculpture-line > [data-current-word] { transform: none; }
+}
 .stage-empty-lyrics {
   position: relative;
   z-index: 10;

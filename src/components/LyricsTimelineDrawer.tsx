@@ -113,7 +113,7 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
   const isLive = song.source === 'live_tab' || song.source === 'live_mic';
   const synced = lyricMatchSource === 'original_score' || lyricMatchSource === 'lrclib_synced' || lyricMatchSource === 'imported_lrc';
   const wordTimed = synced && lyrics.length > 0 && lyrics.every(line => line.wordTiming === 'explicit');
-  const matchBadge = synced ? (wordTimed ? 'TIMED WORDS' : 'TIMED LINES') : plainLyrics ? 'UNTIMED TEXT' : 'NO TIMESTAMPS';
+  const matchBadge = synced ? (wordTimed ? 'TIMED WORDS' : 'ESTIMATED WORDS') : plainLyrics ? 'UNTIMED TEXT' : 'NO TIMESTAMPS';
 
   return (
     <div className="timeline-drawer fixed top-20 bottom-36 left-5 z-50 w-[min(92vw,396px)] oled-surface rounded-3xl flex flex-col overflow-hidden animate-panel-in">
@@ -164,7 +164,8 @@ export const LyricsTimelineDrawer: React.FC<LyricsTimelineDrawerProps> = React.m
                     {lyricOffset >= 0 ? `+${lyricOffset.toFixed(1)}s` : `${lyricOffset.toFixed(1)}s`}
                   </strong>
                 </span>
-                <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[9px] text-white/70 truncate">
+                <span title={synced && !wordTimed ? 'Word transitions are estimated between the supplied lyric timestamps.' : undefined}
+                  className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[9px] text-white/70 truncate">
                   {matchBadge}
                 </span>
                 {isLive && isSyncLocked && (

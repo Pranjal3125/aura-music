@@ -5,7 +5,7 @@ const enhancedLyrics = [
   '[00:33.00]<00:33.00>Golden <00:38.00>echoes<00:43.00>',
   '[01:36.00]<01:36.00>Final <01:42.00>phase<01:47.00>',
 ].join('\n');
-const lineLyrics = '[00:03.00]First whole line\n[00:33.00]Second whole line';
+const lineLyrics = '[00:03.00]First whole line\n[00:06.00]\n[00:33.00]Second whole line\n[00:36.00]';
 
 function laterWordFromScore(lrc) {
   const offset = Number(lrc.match(/\[offset:\s*([+-]?\d+)\s*\]/i)?.[1] || 0) / 1000;
@@ -135,8 +135,42 @@ export async function verifyLyricsPlayback({ client, baseUrl, delay, capturePage
   assert.ok(await evaluate(`window.originalAudio.paused && Math.abs(window.originalAudio.currentTime - ${cue.time}) < 0.15`),
     'The paused MP3 and visible lyric must share the selected timestamp');
   await capturePage?.('night-signal-scattered-words.png');
+  await seek(0.8);
+  // Record foreground words actually painted while the shipped MP3 plays through
+  // the opening vocal. Check the transition times independently of the stage cursor.
+  const livePaints = await evaluate(`new Promise((resolve, reject) => {
+    const firstPaints = {};
+    const deadline = performance.now() + 9000;
+    const audio = window.originalAudio;
+    function observe() {
+      const word = window.lyricPaint.rows.at(-1);
+      if (word && !(word in firstPaints)) firstPaints[word] = audio.currentTime;
+      if (audio.currentTime >= 2.65) resolve(firstPaints);
+      else if (performance.now() > deadline) reject(new Error('Opening vocal did not play'));
+      else requestAnimationFrame(observe);
+    }
+    document.querySelector('button[aria-label="Play"]').click();
+    requestAnimationFrame(observe);
+  })`);
+  for (const [word, onset] of [['Can', 1.250], ['you', 1.467], ['hear', 1.642], ['the', 1.877], ['rain?', 1.991]]) {
+    assert.ok(livePaints[word] >= onset - 0.025 && livePaints[word] <= onset + 0.14,
+      'Playing MP3 should paint ' + word + ' at ' + onset + ', observed ' + JSON.stringify(livePaints));
+  }
   await click('[aria-label="Back to Home"]');
   await until(select('.room-hero .play-original'), 'Return home after original playback');
+
+  const catalogTrack = "Array.from(document.querySelectorAll('.room-track')).find(b => b.textContent.includes('Kesariya'))";
+  await until(catalogTrack, 'Load the catalog');
+  await evaluate(catalogTrack + '.click()');
+  await until(select('button[aria-label="Pause"]'), 'Play the catalog recording');
+  await click('[aria-label="Pause"]');
+  await watchScatteredWords();
+  await seek(13.8);
+  await click('[aria-label="Play"]');
+  for (const word of ['Mujhko', 'itna', 'bataye', 'koi']) {
+    await until(`window.lyricPaint.rows.at(-1) === ${JSON.stringify(word)}`, 'Catalog line must transition to ' + word);
+  }
+  await click('[aria-label="Back to Home"]');
 
   const audioInput = 'input[aria-label="Play a local audio file"]';
   await until(select(audioInput), 'Return to music search');
@@ -171,14 +205,23 @@ export async function verifyLyricsPlayback({ client, baseUrl, delay, capturePage
   await seek(20);
   await until(`!window.lyricPaint.rows.some(text => ['Silver', 'arcs', 'Golden', 'echoes'].includes(text))`, 'Silence between timestamped words');
 
-  await importLyrics(lineLyrics, 'TIMED LINES');
-  await seek(34);
-  await until(painted('Second whole line'), 'A line-timed file must paint its complete phrase at once');
+  await importLyrics(lineLyrics, 'ESTIMATED WORDS');
+  await seek(32.8);
+  await click('[aria-label="Play"]');
+  for (const word of ['Second', 'whole', 'line']) {
+    await until(`window.lyricPaint.rows.at(-1) === ${JSON.stringify(word)}`, 'Advance to ' + word + ' during ordinary line-timed playback');
+  }
+  await click('[aria-label="Pause"]');
+  const places = await evaluate('window.lyricPaint.positions');
+  assert.notDeepEqual(places.Second, places.whole);
+  assert.notDeepEqual(places.whole, places.line);
+  await seek(34.6);
+  await until(painted('whole'), 'Seek backward within an estimated phrase');
   await selectWorld('Sculpture');
   await until(`(() => {
     const line = document.querySelector('.sculpture-line');
-    return line?.textContent.trim() === 'Second whole line' && line.querySelectorAll('span').length <= 1;
-  })()`, 'Sculpture must show a single timed phrase for a line-only LRC');
+    return line?.textContent.trim() === 'Second whole line' && line.querySelector('[data-current-word]')?.textContent === 'whole';
+  })()`, 'Sculpture keeps the same highlighted word after the world changes');
 
   const search = select('input[aria-label="Search songs and artists"]');
   await evaluate(`(() => {

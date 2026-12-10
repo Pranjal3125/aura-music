@@ -132,7 +132,7 @@ export const FisheyeLyricsStage: React.FC<FisheyeLyricsStageProps> = React.memo(
       </div>
 
       {/* Full Active Line Progress Ribbon */}
-      {currentLine.wordTiming !== 'estimated' && <div className="mt-4 sm:mt-5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 max-w-2xl shrink-0">
+      <div className="mt-4 sm:mt-5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 max-w-2xl shrink-0">
         {words.map((wd, idx) => {
           const isAct = idx === activeWordIdx;
           const isSung = idx < activeWordIdx;
@@ -151,7 +151,7 @@ export const FisheyeLyricsStage: React.FC<FisheyeLyricsStageProps> = React.memo(
             </span>
           );
         })}
-      </div>}
+      </div>
     </div>
   );
 });

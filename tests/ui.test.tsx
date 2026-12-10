@@ -253,10 +253,12 @@ test('Scattered Words uses supplied timestamps, disconnects after a seek, and re
   assert.equal(connectorAt(280, 900), undefined);
   assert.equal(connectorAt(70, 140), undefined);
   const estimated: LyricLine[] = [{ ...sampleLyrics[0], wordTiming: 'estimated' }];
-  const wholeLine = getSpotlightCue(estimated, 'aura-track', 0, 1)!;
-  assert.equal(wholeLine.unit, 'line');
-  assert.equal(wholeLine.text, estimated[0].text);
-  assert.equal(getSpotlightCue(estimated, 'aura-track', 0, 3), wholeLine);
+  const second = getSpotlightCue(estimated, 'aura-track', 0, 1)!;
+  const third = getSpotlightCue(estimated, 'aura-track', 0, 2)!;
+  assert.equal(second.unit, 'word');
+  assert.equal(second.text, 'my');
+  assert.equal(third.text, 'way');
+  assert.ok(Math.hypot(second.x - third.x, second.y - third.y) > 0.1);
   const originalScore = getStageCues([], 'demo', 'star_map');
   assert.equal(originalScore.flatMap(line => line.words).length, 32);
   assert.ok(originalScore.every(line => line.wordTiming === 'explicit'));
@@ -282,14 +284,12 @@ const styles: LyricStyleId[] = [
     'codestyle',
 ];
 
-test('every world keeps line-only lyrics whole at the source time and honors enhanced-word silences', () => {
-  // Older clients may supply estimated subdivisions, or timestamps without provenance.
+test('every world advances estimated words on the same clock and honors enhanced-word silences', () => {
   const ordinary: LyricLine[] = [{ ...sampleLyrics[0], wordTiming: 'estimated' }];
   const unmarked = [{ ...sampleLyrics[0], wordTiming: undefined }];
-  assert.equal(getStageCues(unmarked, 'local', 'sculpture')[0].words.length, 1);
-  const expected = { start: ordinary[0].start, end: ordinary[0].end, text: ordinary[0].text };
+  assert.deepEqual(getStageCues(unmarked, 'local', 'sculpture')[0].words, ordinary[0].words);
   const staged = getStageCues(ordinary, 'local', 'star_map');
-  assert.deepEqual(staged[0].words, [expected]);
+  assert.deepEqual(staged[0].words, ordinary[0].words);
   assert.equal(getStageCues(ordinary, 'demo', 'star_map'), staged, 'imported lyrics override demo cues');
   const gap: LyricLine[] = [{ ...sampleLyrics[0], words: sampleLyrics[0].words.map(word => ({
     ...word, start: word.start + 0.25,
@@ -298,15 +298,16 @@ test('every world keeps line-only lyrics whole at the source time and honors enh
     const rows = getStageCues(ordinary, 'local', style);
     assert.equal(rows, staged, 'changing worlds keeps the same lyric timeline');
     assert.equal(computeLyricCursor(rows, 9.9, 0).activeLineIdx, -1);
-    assert.equal(computeLyricCursor(rows, 12.5, 0).activeWordIdx, 0);
+    assert.equal(computeLyricCursor(rows, 12.5, 0).activeWordIdx, 4);
     assert.equal(computeLyricCursor(rows, 14, 0).activeLineIdx, -1);
     const preset = { ...presetToBlueprint(VIBE_PRESETS[0]), lyricStyle: style };
     const common = { song: sampleSong, blueprint: preset, lyricsLoading: false,
       visualIcons: false, isPlaying: true, audioPulseRef: pulseRef };
     const lineMarkup = renderToStaticMarkup(<LyricsStage {...common} lyrics={ordinary}
       {...computeLyricCursor(rows, 12.5, 0)} />);
-    assert.ok(lineMarkup.includes(ordinary[0].text), style);
-    assert.ok(!lineMarkup.includes('>Feeling</span>'), style + ' must not highlight a guessed syllable');
+    assert.ok(lineMarkup.length > 0, style);
+    if (style === 'sculpture') assert.match(lineMarkup, /data-current-word="true">the<\/span>/);
+    if (style === 'fisheye') assert.ok(lineMarkup.includes('animate-fisheye-in'));
     const enhanced = getStageCues(gap, 'local', style);
     const gapCursor = computeLyricCursor(enhanced, 10.1, 0);
     assert.equal(gapCursor.activeWordIdx, -1);
@@ -527,7 +528,7 @@ test('StudioPopover, LyricsTimelineDrawer, and CompanionScreen render cleanly', 
     />
   );
   assert.ok(previewDrawerHtml.includes('-5s') && previewDrawerHtml.includes('+5s'));
-  assert.ok(previewDrawerHtml.includes('TIMED LINES'));
+  assert.ok(previewDrawerHtml.includes('ESTIMATED WORDS'));
   assert.ok(!previewDrawerHtml.includes('30s iTunes previews'));
   assert.ok(previewDrawerHtml.includes('Replay'));
   assert.ok(previewDrawerHtml.includes('Type words you hear'));

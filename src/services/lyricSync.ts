@@ -1,4 +1,56 @@
-import type { LyricLine } from '../types';
+import type { LyricLine, LyricWord } from '../types';
+
+let segmenter: Intl.Segmenter | undefined;
+
+function lyricTokens(text: string): string[] {
+  const tokens: string[] = [];
+  for (const part of text.trim().split(/\s+/u).filter(Boolean)) {
+    if (typeof Intl.Segmenter === 'function' && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u.test(part)) {
+      segmenter ??= new Intl.Segmenter(undefined, { granularity: 'word' });
+      for (const item of segmenter.segment(part)) {
+        if (!item.isWordLike && tokens.length) tokens[tokens.length - 1] += item.segment;
+        else tokens.push(item.segment);
+      }
+    } else if (!/[\p{L}\p{N}]/u.test(part) && tokens.length) {
+      tokens[tokens.length - 1] += ' ' + part;
+    } else {
+      tokens.push(part);
+    }
+  }
+  return tokens;
+}
+
+/** Distribute words between lyric anchors. An unusually long gap to the next line
+ * may include an instrumental break. A supplied end marker always takes precedence. */
+export function buildTimedLine(start: number, end: number, text: string, hasEndMarker = false): LyricLine {
+  const tokens = lyricTokens(text);
+  const lengths = tokens.map(token => Array.from(token.replace(/[^\p{L}\p{N}]/gu, '')).length);
+  const naturalDuration = Math.max(0.8, tokens.length * 0.34 + lengths.reduce((a, b) => a + b, 0) * 0.052);
+  const vocalEnd = !hasEndMarker && end - start > Math.max(2.2, naturalDuration * 2.4)
+    ? start + naturalDuration : end;
+  const weights = lengths.map((n, i) => 0.85 + Math.min(n, 12) * 0.52 + (/[,:;.!?।]$/u.test(tokens[i]) ? 0.4 : 0));
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+  let cursor = start;
+  let elapsedWeight = 0;
+  const words = tokens.map((word, i): LyricWord => {
+    const wordStart = cursor;
+    elapsedWeight += weights[i];
+    cursor = i === tokens.length - 1 ? vocalEnd : start + (vocalEnd - start) * elapsedWeight / totalWeight;
+    return { text: word, start: wordStart, end: cursor };
+  });
+  return { start, end: vocalEnd, text, words, wordTiming: 'estimated' };
+}
+
+/** Keep authored anchors and silences when a single timestamp covers several words. */
+export function expandLyricWords(line: LyricLine): LyricLine {
+  if (!line.words.length) return buildTimedLine(line.start, line.end, line.text);
+  if (!line.words.some(cue => /\s/u.test(cue.text.trim()))) {
+    return line.wordTiming ? line : { ...line, wordTiming: 'estimated' };
+  }
+  const words = line.words.flatMap(cue => /\s/u.test(cue.text.trim())
+    ? buildTimedLine(cue.start, cue.end, cue.text, true).words : [cue]);
+  return { ...line, words, wordTiming: 'estimated' };
+}
 
 export type LyricPhase = 'none' | 'intro' | 'active' | 'interlude' | 'outro';
 
@@ -98,12 +150,12 @@ export function computeLyricCursor(
     let wordIdx = -1;
     const words = line.words;
     for (let j = words.length - 1; j >= 0; j--) {
-      if (t >= words[j].start && (line.wordTiming !== 'explicit' || t < words[j].end)) {
+      if (t >= words[j].start && (!line.wordTiming || t < words[j].end)) {
         wordIdx = j;
         break;
       }
     }
-    if (wordIdx === -1 && words.length > 0 && line.wordTiming !== 'explicit') wordIdx = 0;
+    if (wordIdx === -1 && words.length > 0 && !line.wordTiming) wordIdx = 0;
 
     const lineSpanEnd =
       words.length > 0 ? Math.max(line.end, words[words.length - 1].end) : line.end;

@@ -1,4 +1,5 @@
 import type { LyricLine, LyricStyleId, SongItem, SpotlightCue } from '../types';
+import { expandLyricWords } from '../services/lyricSync';
 
 // An authored visual score for the bundled 8-bar, 112 BPM instrumental.
 // It is displayed only in its typography demo, and never returned by lyric search.
@@ -15,16 +16,12 @@ const demoScore: LyricLine[] = [
 
 const stageLines = new WeakMap<LyricLine[], LyricLine[]>();
 
-/** All visual worlds share the supplied timing resolution, including across seeks and displays. */
+/** Cache the same word timeline for each visual world and the companion. */
 export function getStageCues(lyrics: LyricLine[], source: SongItem['source'] | undefined, style: LyricStyleId) {
   if (!lyrics.length) return source === 'demo' && style === 'star_map' ? demoScore : lyrics;
   const cached = stageLines.get(lyrics);
   if (cached) return cached;
-  const normalized = lyrics.map((line): LyricLine => {
-    if (line.wordTiming === 'explicit' && line.words.length) return line;
-    const { text, start, end } = line;
-    return { ...line, wordTiming: 'estimated', words: [{ text, start, end }] };
-  });
+  const normalized = lyrics.map(expandLyricWords);
   stageLines.set(lyrics, normalized);
   stageLines.set(normalized, normalized);
   return normalized;
@@ -41,9 +38,7 @@ function buildCues(lines: LyricLine[], songId: string) {
   };
   const points: SpotlightCue[] = [];
   return lines.map(line => {
-    const wordCues = line.wordTiming === 'explicit' && line.words.length > 0;
-    const timings = wordCues ? line.words : [line];
-    return timings.map(source => {
+    return line.words.map(source => {
       const index = points.length;
       const last = points[index - 1], beforeLast = points[index - 2];
       let x = 0.5, y = 0.5, best = -1;
@@ -58,7 +53,7 @@ function buildCues(lines: LyricLine[], songId: string) {
       }
       const cue: SpotlightCue = {
         text: source.text, start: source.start, end: source.end,
-        unit: wordCues ? 'word' : 'line', index, x, y,
+        unit: 'word', index, x, y,
       };
       points.push(cue);
       return cue;
@@ -75,8 +70,7 @@ export function getSpotlightCue(lyrics: LyricLine[], songId: string, lineIndex: 
     scene = { songId, lines: buildCues(lyrics, songId) };
     scenes.set(lyrics, scene);
   }
-  const row = scene.lines[lineIndex];
-  return row[0]?.unit === 'line' ? row[0] : row[wordIndex];
+  return scene.lines[lineIndex][wordIndex];
 }
 
 export function connectorAt(ageMs: number, durationMs: number) {

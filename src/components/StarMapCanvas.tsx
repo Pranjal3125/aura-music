@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SpotlightCue } from '../types';
 import { connectorAt, isContinuousCue } from '../engine/wordSpotlight';
 
@@ -164,13 +164,13 @@ export const StarMapCanvas = memo(function StarMapCanvas(props: Props) {
       redraw.current = undefined;
     };
   }, []);
-  useEffect(() => { redraw.current?.(); }, [props.cue, props.playing, props.songId, props.title, props.artist]);
+  useLayoutEffect(() => { redraw.current?.(); }, [props.cue, props.playing, props.songId, props.title, props.artist]);
 
   return (
     <div className="scattered-stage" data-aura-star-map="true">
       <canvas ref={canvasRef} data-aura-stage-canvas="true" aria-hidden="true" />
       <p dir="auto" aria-live="polite" aria-atomic="true" className={fallback ? 'scattered-caption' : 'sr-only'}>
-        {props.caption || props.title}
+        {fallback ? props.cue?.text || props.title : props.caption || props.title}
       </p>
     </div>
   );

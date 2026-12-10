@@ -1,5 +1,7 @@
 import { LyricLine, LyricMatchSource, LyricWord, SongItem, VibePalette } from '../types';
 import { matchesRecordingDuration } from './recordingDuration';
+import { buildTimedLine, expandLyricWords } from './lyricSync';
+export { buildTimedLine } from './lyricSync';
 
 function decodeHtml(str: string): string {
   if (!str) return '';
@@ -1063,36 +1065,6 @@ export function extractAllSongArtists(song: Pick<SongItem, 'title' | 'artist'>):
   return combined;
 }
 
-/**
- * Builds natural vocal-cadence word timings inside a line.
- */
-export function buildTimedLine(start: number, end: number, text: string): LyricLine {
-  const rawWords = text.trim().split(/\s+/).filter(Boolean);
-  const wordCount = rawWords.length;
-  // Syllable/character-aware vocal cadence: snappy on short 1-2 word hooks ("No lie")
-  // while never rushing ahead on slower poetic ballad lines.
-  const totalChars = rawWords.reduce(
-    (acc, w) => acc + w.replace(/[^\p{L}\p{N}]/gu, '').length,
-    0
-  );
-  const naturalCap = Math.min(6.2, Math.max(0.75, wordCount * 0.34 + totalChars * 0.052));
-  const sweepEnd = Math.min(end, start + naturalCap);
-  const totalDur = Math.max(0, sweepEnd - start);
-
-  const weights = rawWords.map((w) => Math.max(0.95, w.replace(/[^\p{L}\p{N}]/gu, '').length * 0.52 + 0.85));
-  const sum = weights.reduce((a, b) => a + b, 0);
-
-  let cursor = start;
-  const words: LyricWord[] = rawWords.map((w, i) => {
-    const seg = (weights[i] / sum) * totalDur;
-    const obj: LyricWord = { text: w, start: cursor, end: cursor + seg };
-    cursor += seg;
-    return obj;
-  });
-
-  return { start, end, text, words, wordTiming: 'estimated' };
-}
-
 const LRC_CREDIT_LINE_RX =
   /^(?:(?:title|artist|album|lyrics?\s*by|music\s*by|composed\s*by|produced\s*by|synced\s*by|written\s*by|arranger|composer|lyricist)\s*[:：]|(?:作词|作曲|编曲|制作人|演唱|词|曲)\s*[:：])/i;
 
@@ -1199,10 +1171,9 @@ export function parseLrc(lrc: string, fallbackDuration = 220): LyricLine[] {
     if (boundary <= ev.time) continue;
     const enhancedWords = parseInlineEnhancedWords(ev.rawBody, ev.time, boundary, offsetSec);
     if (enhancedWords) {
-      lines.push({ start: ev.time, end: enhancedWords.at(-1)!.end, text: ev.text, words: enhancedWords, wordTiming: 'explicit' });
+      lines.push(expandLyricWords({ start: ev.time, end: enhancedWords.at(-1)!.end, text: ev.text, words: enhancedWords, wordTiming: 'explicit' }));
     } else {
-      const phrase = { text: ev.text, start: ev.time, end: boundary };
-      lines.push({ ...phrase, words: [phrase], wordTiming: 'estimated' });
+      lines.push(buildTimedLine(ev.time, boundary, ev.text, events[i + 1]?.text === ''));
     }
   }
 
@@ -1458,9 +1429,12 @@ export async function fetchSyncedLyricsDetailed(
       return normalizeForMatch(cleanTrackTitle(item.trackName || '')) === normalizeForMatch(baseTitle) &&
         sameRelease(song.title, item.trackName || '') &&
         (!artists.length || matchesArtist(artists, item.artistName || ''));
-    }).map(item => ({ item, score: scoreLrcCandidate(item, song, baseTitle, customQuery ? [] : artists) }))
+    }).map(item => ({
+      item, score: scoreLrcCandidate(item, song, baseTitle, customQuery ? [] : artists),
+      hasWordTags: /<\d{1,3}:[0-5]\d(?:[.:]\d{1,3})?>/.test(item.syncedLyrics || ''),
+    }))
       .filter(candidate => candidate.score >= minAcceptableScore)
-      .sort((a, b) => b.score - a.score);
+      .sort((a, b) => b.score - a.score || Number(b.hasWordTags) - Number(a.hasWordTags));
     for (const { item } of eligible) {
       if (!item.syncedLyrics) continue;
       const lines = parseLrc(item.syncedLyrics, refDur || item.duration || 220);

@@ -98,10 +98,11 @@ test('parseLrc filters empty notes, bilingual duplicates, multi-timestamps, inli
   const lines = parseLrc(raw, 200);
   assert.equal(lines.length, 3);
   assert.equal(lines[0].text, 'Feeling my way through the darkness');
-  assert.equal(lines[0].wordTiming, 'explicit');
-  assert.deepEqual(lines[0].words.map(word => [word.text, word.start]), [
-    ['Feeling', 12.55], ['my way through the darkness', 12.8],
-  ]);
+  assert.equal(lines[0].wordTiming, 'estimated');
+  assert.deepEqual(lines[0].words.map(word => word.text), ['Feeling', 'my', 'way', 'through', 'the', 'darkness']);
+  assert.equal(lines[0].words[0].start, 12.55);
+  assert.equal(lines[0].words[1].start, 12.8);
+  assert.equal(lines[0].words.at(-1)?.end, 17);
   assert.equal(lines[1].wordTiming, 'estimated');
   assert.equal(lines[1].text, 'Guided by a beating heart');
   assert.equal(lines[1].start, 17);
@@ -1464,24 +1465,58 @@ test('plain lyrics stay readable while a mismatched-duration LRC is excluded fro
   } finally { globalThis.fetch = original; }
 });
 
+test('equally matched catalog scores prefer supplied word timings', async () => {
+  const originalFetch = globalThis.fetch;
+  const recording = { trackName: 'After Hours Signal', artistName: 'Fixture Artist', duration: 140 };
+  globalThis.fetch = async () => Response.json([
+    { ...recording, id: 841, syncedLyrics: '[00:03]Slow wave\n[00:08]Blue room' },
+    { ...recording, id: 842, syncedLyrics: '[00:03]<00:03>Slow <00:05>wave\n[00:08]<00:08>Blue <00:10>room' },
+  ]);
+  try {
+    const result = await fetchSyncedLyricsDetailed({ id: 'tied-word-scores', title: recording.trackName, artist: recording.artistName,
+      album: '', duration: 140, audioUrl: '', artworkUrl: '', source: 'local', isFullTrack: true });
+    assert.equal(result.lines[0].wordTiming, 'explicit');
+    assert.equal(result.lines[0].words[1].start, 5);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('enhanced LRC preserves cue boundaries including late starts, phrase tags, and silence', () => {
   const lines = parseLrc('[00:01.00]<00:01.40>New<00:01.90>whole phrase<00:03.00>\n[00:05.00]Line-only cue', 12);
-  assert.deepEqual(lines[0].words, [
-    { text: 'New', start: 1.4, end: 1.9 }, { text: 'whole phrase', start: 1.9, end: 3 },
-  ]);
+  assert.deepEqual(lines[0].words.map(word => word.text), ['New', 'whole', 'phrase']);
+  assert.deepEqual(lines[0].words[0], { text: 'New', start: 1.4, end: 1.9 });
+  assert.equal(lines[0].words[1].start, 1.9);
+  assert.equal(lines[0].words[2].end, 3);
   assert.equal(computeLyricCursor(lines, 1.39, 0).activeWordIdx, -1);
   assert.equal(computeLyricCursor(lines, 1.4, 0).activeWordIdx, 0);
   assert.equal(computeLyricCursor(lines, 1.9, 0).activeWordIdx, 1);
   assert.equal(computeLyricCursor(lines, 3.01, 0).activeWordIdx, -1);
   assert.equal(lines[1].wordTiming, 'estimated');
   const held = parseLrc('[00:01.00]A long held line\n[00:20.00]\n[00:27.00]Final phrase', 60);
-  assert.deepEqual(held[0].words, [{ text: 'A long held line', start: 1, end: 20 }]);
+  assert.deepEqual(held[0].words.map(word => word.text), ['A', 'long', 'held', 'line']);
+  assert.equal(held[0].words[0].start, 1);
+  assert.equal(held[0].words.at(-1)?.end, 20);
   assert.equal(computeLyricCursor(held, 19.99, 0).activeLineIdx, 0);
   assert.equal(computeLyricCursor(held, 20, 0).phase, 'interlude');
   assert.equal(computeLyricCursor(held, 26.99, 0).phase, 'interlude');
-  assert.equal(computeLyricCursor(held, 59.99, 0).activeLineIdx, 1);
+  assert.equal(computeLyricCursor(held, 27, 0).activeLineIdx, 1);
+  assert.equal(computeLyricCursor(held, 59.99, 0).phase, 'outro', 'an untimestamped outro does not stretch the last phrase');
   assert.equal(computeLyricCursor(held, 60, 0).phase, 'outro');
   assert.deepEqual(parseLrc('[00:70.50] invalid seconds', 100), []);
+});
+
+test('line-synced words advance within each vocal window and restart on the next line anchor', () => {
+  const rows = parseLrc('[00:04]दिल की धड़कन सुनो\n[00:08]one more time\n[00:10]\n[00:15]one more time', 20);
+  assert.deepEqual(rows[0].words.map(word => word.text), ['दिल', 'की', 'धड़कन', 'सुनो']);
+  for (const [i, row] of rows.entries()) {
+    row.words.forEach((word, j) => {
+      assert.ok(word.end > word.start);
+      const cursor = computeLyricCursor(rows, (word.start + word.end) / 2, 0);
+      assert.deepEqual([cursor.activeLineIdx, cursor.activeWordIdx], [i, j]);
+    });
+  }
+  assert.equal(rows[0].words.at(-1)?.end, 8);
+  assert.equal(rows[1].words[0].start, 8);
+  assert.equal(computeLyricCursor(rows, 12, 0).phase, 'interlude');
 });
 
 test('remote audio checks real media duration before playing and cancels stale metadata on a switch', async () => {
